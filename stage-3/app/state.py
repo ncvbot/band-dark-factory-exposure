@@ -6,6 +6,7 @@ A package is the pair (ecosystem, name); versions are compared by their ecosyste
 """
 from bisect import bisect_left, insort
 
+from . import requirements
 from .exposure_index import ExposureIndex
 from .models import Advisory, Deployment, Release
 from .versions import Range, parse_version
@@ -25,6 +26,12 @@ class Caller:
 
 def _key(ecosystem, text):
     return parse_version(ecosystem, text)
+
+
+def _range(ecosystem, item):
+    first, last = item["introduced"], item["fixed"]
+    return Range(None if first is None else _key(ecosystem, first),
+                 None if last is None else _key(ecosystem, last), first, last)
 
 
 class State:
@@ -61,6 +68,7 @@ class State:
         self.index = ExposureIndex()
         self.plans = {}             # day -> plan dict
         self.day = 0
+        self.floor = 0              # oldest day as_of can name (the day an imported document ended)
         self.idem = {}              # (scope, key) -> [fingerprint, status, body text]
         self.option_cache = {}      # package -> planner.PackageData (dropped when it goes stale)
 
@@ -81,7 +89,8 @@ class State:
     def _ev_release(self, ev):
         pk = (ev["ecosystem"], ev["package"])
         key = _key(pk[0], ev["version"])
-        self.releases.setdefault(pk, {})[key] = Release(ev["version"], ev["day"])
+        requires = [(r["package"], _range(pk[0], r["range"])) for r in ev.get("requires", ())]
+        self.releases.setdefault(pk, {})[key] = Release(ev["version"], ev["day"], requires)
         insort(self.release_order.setdefault(pk, []), key)
         self.option_cache.pop(pk, None)
 
@@ -109,7 +118,8 @@ class State:
             if adv.contains(key):
                 for dep_id in dep_ids:
                     dep = self.deployments[dep_id]
-                    self.index.open(dep, adv, dep.packages[pk][1], ev["day"])
+                    self.index.open(dep, adv, dep.packages[pk][1], ev["day"],
+                                    dep.via.get(pk, ()))
 
     def _ev_exploited(self, ev):
         adv = self.advisories[ev["advisory_id"]]
@@ -126,8 +136,10 @@ class State:
         dep = self.deployments[ev["deployment_id"]]
         if "criticality" in ev:
             self.index.set_criticality(dep, ev["criticality"])
+            dep.crit_log.append((ev["day"], ev["criticality"]))
         if "windows" in ev:
             dep.set_windows(ev["windows"])
+            dep.windows_log.append((ev["day"], list(ev["windows"])))
 
     def _ev_token(self, ev):
         if "role" in ev:
@@ -151,6 +163,8 @@ class State:
     def set_running(self, dep: Deployment, new: dict, day: int):
         """Replace what `dep` runs and open or close its exposures accordingly."""
         old = dep.packages
+        if new == old:
+            new = old                   # the same list again: share it in the scan log
         changed = set()
         retexted = set()
         for pk in old.keys() | new.keys():
@@ -169,19 +183,23 @@ class State:
             if pk in new:
                 self.running.setdefault(pk, {}).setdefault(new[pk][0], set()).add(dep_id)
         dep.packages = new
+        dep.scan_log.append((day, new))
+        dep.via = requirements.via_map(self, new)
         for adv_id, ex in list(self.index.of_deployment(dep_id).items()):
             pk = ex.advisory.pk
             if pk in changed:
                 if pk in new and ex.advisory.contains(new[pk][0]):
-                    ex.version = new[pk][1]
+                    ex.note(day, new[pk][1], dep.via[pk])
                 else:
-                    self.index.close(ex)
+                    self.index.close(ex, day)
             elif pk in retexted:
-                ex.version = new[pk][1]
+                ex.note(day, new[pk][1], dep.via[pk])
+            elif pk in dep.via and ex.via != dep.via[pk]:
+                ex.note(day, ex.version, dep.via[pk])
         for pk in changed:
             if pk not in new:
                 continue
             key, text = new[pk]
             for adv in self.advisories_by_package.get(pk, ()):
                 if adv.contains(key) and adv.advisory_id not in self.index.of_deployment(dep_id):
-                    self.index.open(dep, adv, text, day)
+                    self.index.open(dep, adv, text, day, dep.via[pk])

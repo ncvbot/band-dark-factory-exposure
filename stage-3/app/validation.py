@@ -116,6 +116,26 @@ def ranges_value(ecosystem, value):
     return [range_value(ecosystem, item) for item in value]
 
 
+def requires_value(ecosystem, own_package, value):
+    """A release's `requires`: up to 10 other packages of its ecosystem, once each, each with a
+    range of versions. Returns the list as written, ready for the journal."""
+    if not isinstance(value, list) or len(value) > 10:
+        raise validation_failed("requires must be a list of at most 10 requirements")
+    seen = set()
+    out = []
+    for item in value:
+        check_fields(item, required=("package", "range"), name="requirement")
+        name = package_name(item["package"])
+        if name == own_package:
+            raise validation_failed("a release cannot require its own package")
+        if name in seen:
+            raise validation_failed("a package is required twice")
+        seen.add(name)
+        rng = range_value(ecosystem, item["range"])
+        out.append({"package": name, "range": rng.to_json()})
+    return out
+
+
 def idempotency_key(value):
     if value is None or not 1 <= len(value) <= MAX_KEY_LENGTH or value != value.strip():
         raise validation_failed("Idempotency-Key must be 1 to 200 characters")

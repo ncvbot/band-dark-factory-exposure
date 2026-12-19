@@ -18,9 +18,23 @@ def _deployment_for(req, app):
     return dep
 
 
+def as_of_value(state, text):
+    """The `as_of` day of a read: an integer from the oldest readable day to the highest accepted
+    day; None when the read is not of the past."""
+    if text is None:
+        return None
+    if re.fullmatch(r"[0-9]{1,9}", text) is None or not state.floor <= int(text) <= state.day:
+        raise validation_failed("as_of must be a day from %d to %d" % (state.floor, state.day))
+    return int(text)
+
+
 @route("GET", r"/deployments/([^/]*)", ("team", "ops"))
 def get_deployment(req, app):
-    return reply(200, {"deployment": _deployment_for(req, app).to_json()})
+    dep = _deployment_for(req, app)
+    as_of = as_of_value(app.state, query_params(req.query, ("as_of",)).get("as_of"))
+    if as_of is None or as_of == app.state.day:
+        return reply(200, {"deployment": dep.to_json()})
+    return reply(200, {"deployment": dep.as_of_json(as_of)})
 
 
 @route("POST", r"/deployments/([^/]*)/scans", ("scanner",))
@@ -83,7 +97,7 @@ def post_change(req, app):
 
 @route("GET", r"/exposures", ("team", "ops"))
 def get_exposures(req, app):
-    params = query_params(req.query, ("deployment_id", "limit", "after", "ecosystem"))
+    params = query_params(req.query, ("deployment_id", "limit", "after", "ecosystem", "as_of"))
     ecosystem = ecosystem_value(params["ecosystem"]) if "ecosystem" in params else None
     limit = 100
     if "limit" in params:
@@ -98,21 +112,31 @@ def get_exposures(req, app):
             raise validation_failed("after must be <deployment_id>/<advisory_id>")
         after = (parts[0], parts[1])
     state = app.state
+    as_of = as_of_value(state, params.get("as_of"))
     team_id = req.caller.team_id if req.caller.role == "team" else None
     deployment_id = params.get("deployment_id")
     if deployment_id is not None:
         dep = state.deployments.get(deployment_id)
         if dep is None or (team_id is not None and dep.team_id != team_id):
             raise not_found("no such deployment")
-    rows = state.index.page(state.deployment_ids, team_id, state.deployments, deployment_id,
-                            after, limit, ecosystem)
-    return reply(200, {"exposures": [ex.to_json(state.day) for ex in rows[:limit]],
-                       "has_more": len(rows) > limit})
+    if as_of is None or as_of == state.day:
+        rows = state.index.page(state.deployment_ids, team_id, state.deployments, deployment_id,
+                                after, limit, ecosystem)
+        shown = [ex.to_json(state.day) for ex in rows[:limit]]
+    else:
+        rows = state.index.page_as_of(as_of, state.deployment_ids, team_id, state.deployments,
+                                      deployment_id, after, limit, ecosystem)
+        shown = [ex.to_json_as_of(as_of) for ex in rows[:limit]]
+    return reply(200, {"exposures": shown, "has_more": len(rows) > limit})
 
 
 @route("GET", r"/summary", ("ops",))
 def get_summary(req, app):
-    return reply(200, app.state.index.summary(app.state.day))
+    state = app.state
+    as_of = as_of_value(state, query_params(req.query, ("as_of",)).get("as_of"))
+    if as_of is None or as_of == state.day:
+        return reply(200, state.index.summary(state.day))
+    return reply(200, state.index.summary_as_of(as_of, state.deployments))
 
 
 @route("POST", r"/tokens", ("ops",))
@@ -151,8 +175,8 @@ def post_token(req, app):
 def post_freeze(req, app):
     body = req.json_body()
     check_fields(body, required=("deployment_id", "from", "until", "day"))
-    if not isinstance(body["deployment_id"], str):
-        raise validation_failed("deployment_id must be a string")
+    if not is_identifier(body["deployment_id"]):
+        raise validation_failed("deployment_id is not a valid id")
     day_value(body["day"])
     first = int_in(body["from"], body["day"], None, "from")
     int_in(body["until"], first, None, "until")

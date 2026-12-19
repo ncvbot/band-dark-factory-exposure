@@ -3,17 +3,18 @@ from .errors import ApiError, not_found
 from .mutation import require_key, run
 from .router import reply, route
 from .validation import (check_fields, day_value, identifier, int_in, optional_ecosystem,
-                         package_name, ranges_value, version_value)
+                         package_name, ranges_value, requires_value, version_value)
 
 
 @route("POST", r"/releases", ("feed",))
 def post_release(req, app):
     body = req.json_body()
-    check_fields(body, required=("package", "version", "day"), optional=("ecosystem",))
+    check_fields(body, required=("package", "version", "day"), optional=("ecosystem", "requires"))
     ecosystem = optional_ecosystem(body)
     package = package_name(body["package"])
     key = version_value(ecosystem, body["version"])
     day_value(body["day"])
+    requires = requires_value(ecosystem, package, body["requires"]) if "requires" in body else []
     idem = require_key(req)
     pk = (ecosystem, package)
 
@@ -21,7 +22,7 @@ def post_release(req, app):
         if state.release_of(pk, key) is not None:
             raise ApiError(409, "already_released", "that package version is already released")
         record = {"ecosystem": ecosystem, "package": package, "version": body["version"],
-                  "day": body["day"]}
+                  "day": body["day"], "requires": requires}
         return dict(record, op="release"), 201, {"release": record}
     return run(req, app, idem, body, decide)
 

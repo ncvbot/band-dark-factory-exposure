@@ -2,17 +2,22 @@
 
 
 class Release:
-    __slots__ = ("text", "day", "yanked_day")
+    __slots__ = ("text", "day", "yanked_day", "requires")
 
-    def __init__(self, text, day):
+    def __init__(self, text, day, requires=()):
         self.text = text            # the version as it was released
         self.day = day
         self.yanked_day = None
+        self.requires = tuple(requires)     # of (package name, Range); same ecosystem
+
+    def requires_json(self) -> list:
+        return [{"package": name, "range": rng.to_json()} for name, rng in self.requires]
 
 
 class Deployment:
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "window_days",
-                 "packages", "last_scan_day", "freezes")
+                 "packages", "last_scan_day", "freezes", "via", "crit_log", "windows_log",
+                 "scan_log")
 
     def __init__(self, deployment_id, team_id, criticality, windows):
         self.deployment_id = deployment_id
@@ -22,6 +27,10 @@ class Deployment:
         self.packages = {}          # (ecosystem, name) -> (version key, version text as scanned)
         self.last_scan_day = None
         self.freezes = []           # (from, until) of every freeze
+        self.via = {}               # package -> names of the top-level packages that reach it
+        self.crit_log = [(0, criticality)]      # (day, criticality) after each change
+        self.windows_log = [(0, list(windows))]
+        self.scan_log = []          # (day, packages) of every scan
 
     def set_windows(self, windows):
         self.windows = list(windows)
@@ -42,6 +51,35 @@ class Deployment:
         return {"deployment_id": self.deployment_id, "team_id": self.team_id,
                 "criticality": self.criticality, "windows": list(self.windows),
                 "packages": self.package_records(), "last_scan_day": self.last_scan_day}
+
+    def criticality_on(self, day: int) -> int:
+        """Criticality at the end of `day`."""
+        return _at(self.crit_log, day)
+
+    def as_of_json(self, day: int) -> dict:
+        """The deployment as it stood at the end of `day`."""
+        scan = _at(self.scan_log, day, None)
+        return {"deployment_id": self.deployment_id, "team_id": self.team_id,
+                "criticality": _at(self.crit_log, day), "windows": list(_at(self.windows_log, day)),
+                "packages": [] if scan is None else self.package_records(scan[1]),
+                "last_scan_day": None if scan is None else scan[0]}
+
+
+def _at(log, day, default=...):
+    """Value of the last entry of `log` (day, value...) with entry day <= day."""
+    lo, hi = 0, len(log)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if log[mid][0] <= day:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        if default is ...:
+            raise ValueError("no history")
+        return default
+    entry = log[lo - 1]
+    return entry[1] if default is ... else entry
 
 
 class Advisory:
@@ -81,14 +119,33 @@ class Advisory:
 
 
 class Exposure:
-    __slots__ = ("deployment", "advisory", "version", "opened_day", "fix_by")
+    __slots__ = ("deployment", "advisory", "version", "via", "opened_day", "fix_by", "closed_day",
+                 "states")
 
-    def __init__(self, deployment, advisory, version, opened_day, fix_by):
+    def __init__(self, deployment, advisory, version, opened_day, fix_by, via=()):
         self.deployment = deployment
         self.advisory = advisory
         self.version = version      # text, as the latest scan wrote it
+        self.via = list(via)
         self.opened_day = opened_day
         self.fix_by = fix_by
+        self.closed_day = None      # the day it stopped holding, None while open
+        self.states = [(opened_day, version, self.via)]     # (day, version, via) as they changed
+
+    def note(self, day, version, via):
+        """Record a change of version or via made on `day`."""
+        self.version = version
+        self.via = via
+        if self.states[-1][0] == day:
+            self.states[-1] = (day, version, via)
+        elif self.states[-1][1] != version or self.states[-1][2] != via:
+            self.states.append((day, version, via))
+
+    def open_at(self, day: int) -> bool:
+        return self.opened_day <= day and (self.closed_day is None or self.closed_day > day)
+
+    def state_at(self, day: int):
+        return _at(self.states, day, None)
 
     def base_weight(self) -> int:
         """criticality x severity x the exploited factor (the overdue factor depends on the day)."""
@@ -109,10 +166,20 @@ class Exposure:
         return {"deployment_id": self.deployment.deployment_id,
                 "advisory_id": self.advisory.advisory_id,
                 "ecosystem": self.advisory.pk[0], "package": self.advisory.pk[1],
-                "version": self.version,
+                "version": self.version, "via": list(self.via),
                 "opened_day": self.opened_day, "fix_by": self.fix_by,
                 "exploited": self.advisory.exploited_day is not None,
                 "overdue": highest_day > self.fix_by}
+
+    def to_json_as_of(self, day: int) -> dict:
+        """The exposure as it stood at the end of `day` (it must be open then)."""
+        _, version, via = self.state_at(day)
+        adv = self.advisory
+        return {"deployment_id": self.deployment.deployment_id, "advisory_id": adv.advisory_id,
+                "ecosystem": adv.pk[0], "package": adv.pk[1], "version": version,
+                "via": list(via), "opened_day": self.opened_day, "fix_by": self.fix_by,
+                "exploited": adv.exploited_day is not None and adv.exploited_day <= day,
+                "overdue": day > self.fix_by}
 
 
 def fix_by_offset(severity: int) -> int:
