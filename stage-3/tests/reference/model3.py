@@ -739,9 +739,12 @@ class Model:
     def baseline_plan(self, day, slots):
         """Stage-3 starting policy (see RULES.md): walks adding single upgrades the rule allows; when a walk adds nothing,
         the first exposure on the list that a set of upgrades of its deployment closes gets the smallest such set; stop when
-        there is none."""
+        there is none.  (Failed set searches are cached: adding upgrades elsewhere can only make a set cost more.)"""
         ups = []
         order = self.ranked(day)
+        fail = {}          # (did, aid) -> number of upgrades of did in the plan when the set search failed
+        single_fail = {}   # (did, aid) -> same, for the single-upgrade walk
+        mine = lambda did: sum(1 for u in ups if u["deployment_id"] == did)
         while True:
             added = False
             for did, aid in order:
@@ -749,20 +752,28 @@ class Model:
                 key = (a["ecosystem"], a["package"])
                 if any(u["deployment_id"] == did and (u["ecosystem"], u["package"]) == key for u in ups):
                     continue
+                if single_fail.get((did, aid)) == mine(did):
+                    continue
+                ok = False
                 for v in self.closing_versions(did, aid):
                     cand = {"deployment_id": did, "ecosystem": key[0], "package": key[1], "version": v}
                     if self.add_allowed(did, ups, [cand], slots):
                         ups.append(cand)
-                        added = True
+                        added = ok = True
                         break
+                if not ok:
+                    single_fail[(did, aid)] = mine(did)
             if added:
                 continue
             for did, aid in order:
+                if fail.get((did, aid)) == mine(did):
+                    continue
                 s = self.find_set(did, aid, ups, slots)
                 if s:
                     ups.extend(s)
                     added = True
                     break
+                fail[(did, aid)] = mine(did)
             if not added:
                 return ups
 
