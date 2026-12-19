@@ -22,7 +22,7 @@ KEYS_V1 = {"format", "version", "teams", "feed_token", "scanner_token", "ops_tok
            "deployments", "releases", "advisories", "exposures", "plans", "day", "idem", "digest"}
 KEYS_V2 = (KEYS_V1 - {"digest"}) | {"yanks", "freezes", "digest"}
 KEYS_V3 = (KEYS_V2 - {"digest"}) | {"floor", "digest"}
-KEYS = (KEYS_V3 - {"digest"}) | {"summaries", "package_table", "digest"}
+KEYS = (KEYS_V3 - {"digest"}) | {"summaries", "package_table", "entry_table", "digest"}
 
 
 def _canonical(doc: dict) -> str:
@@ -39,15 +39,20 @@ def _packages(packages) -> list:
     return [[eco, name, packages[(eco, name)][1]] for eco, name in sorted(packages)]
 
 
-def _scan_log(dep, number) -> list:
-    """What each scan changed, with packages as their number in the document's package table:
-    [day, [package, version, package, version, ...], [package, ...]]."""
+def _scan_log(dep, number, entries, entry_no) -> list:
+    """What each scan changed: [day, [entry, ...], [package, ...]] where an entry is a number in
+    the document's entry table (a package at a version text) and a package one in its package
+    table."""
     out = []
     for day, sets, dels in dep.scan_log:
         flat = []
         for i in range(0, len(sets), 2):
-            flat.append(number[sets[i]])
-            flat.append(sets[i + 1][1])
+            key = (sets[i], sets[i + 1][1])
+            n = entry_no.get(key)
+            if n is None:
+                n = entry_no[key] = len(entries)
+                entries.append([number[sets[i]], sets[i + 1][1]])
+            flat.append(n)
         out.append([day, flat, [number[pk] for pk in dels]])
     return out
 
@@ -56,21 +61,23 @@ def build(state) -> str:
     """The export document as JSON text (digest included)."""
     table = sorted(state.releases)
     number = {pk: i for i, pk in enumerate(table)}
+    entries, entry_no = [], {}
+    deployments = [
+        {"deployment_id": d.deployment_id, "team_id": d.team_id, "criticality": d.criticality,
+         "windows": list(d.windows), "last_scan_day": d.last_scan_day,
+         "packages": _packages(d.packages),
+         "criticality_log": [list(e) for e in d.crit_log],
+         "windows_log": [[day, list(w)] for day, w in d.windows_log],
+         "scan_log": _scan_log(d, number, entries, entry_no), "imported": d.imported,
+         "base_opened": sorted(d.base_opened.items())}
+        for d in (state.deployments[i] for i in state.deployment_ids)]
     doc = {
         "format": FORMAT, "version": VERSION,
         "teams": [{"team_id": t, "token": state.team_tokens[t]} for t in sorted(state.team_tokens)],
         "feed_token": state.role_tokens["feed"], "scanner_token": state.role_tokens["scanner"],
         "ops_token": state.role_tokens["ops"],
         "held_tokens": sorted(state.held_tokens),
-        "deployments": [
-            {"deployment_id": d.deployment_id, "team_id": d.team_id, "criticality": d.criticality,
-             "windows": list(d.windows), "last_scan_day": d.last_scan_day,
-             "packages": _packages(d.packages),
-             "criticality_log": [list(e) for e in d.crit_log],
-             "windows_log": [[day, list(w)] for day, w in d.windows_log],
-             "scan_log": _scan_log(d, number), "imported": d.imported,
-             "base_opened": sorted(d.base_opened.items())}
-            for d in (state.deployments[i] for i in state.deployment_ids)],
+        "deployments": deployments,
         "releases": [{"ecosystem": pk[0], "package": pk[1], "version": rel.text, "day": rel.day,
                       "yanked_day": rel.yanked_day, "requires": rel.requires_json()}
                      for pk in sorted(state.releases)
@@ -88,6 +95,7 @@ def build(state) -> str:
         "day": state.day,
         "floor": state.floor,
         "package_table": [list(pk) for pk in table],
+        "entry_table": entries,
         "summaries": [[day, [[k, v[0], v[1], v[2]] for k, v in sorted(buckets.items())]]
                       for day, buckets in state.index.snapshots],
         "idem": [[scope, key, e[0], e[1], e[2]] for (scope, key), e in state.idem.items()],
@@ -177,6 +185,7 @@ def _from_v3(doc: dict) -> dict:
     table = sorted({(r["ecosystem"], r["package"]) for r in doc["releases"]})
     number = {pk: i for i, pk in enumerate(table)}
     out["package_table"] = [list(pk) for pk in table]
+    entries, entry_no = [], {}
     deployments = []
     open_ids = {}
     for e in doc["exposures"]:
@@ -192,12 +201,19 @@ def _from_v3(doc: dict) -> dict:
             after = {(p[0], p[1]): p[2] for p in entry[1]}
             sets, dels = _delta(before, after)
             _need(all((p[0], p[1]) in number for p in sets + dels))
-            log.append([entry[0], [x for p in sets for x in (number[(p[0], p[1])], p[2])],
-                        [number[(p[0], p[1])] for p in dels]])
+            flat = []
+            for p in sets:
+                n = entry_no.get((p[0], p[1], p[2]))
+                if n is None:
+                    n = entry_no[(p[0], p[1], p[2])] = len(entries)
+                    entries.append([number[(p[0], p[1])], p[2]])
+                flat.append(n)
+            log.append([entry[0], flat, [number[(p[0], p[1])] for p in dels]])
             before = after
         deployments.append(dict(d, scan_log=log, imported=doc["floor"] > 0,
                                 base_opened=[list(x) for x in sorted(open_ids.get(d["deployment_id"], {}).items())]))
     out["deployments"] = deployments
+    out["entry_table"] = entries
     out["exposures"] = [[e[0], e[1], e[2]] for e in doc["exposures"] if e[3] is None]
     return out
 
@@ -327,8 +343,16 @@ def _restore(state, doc) -> None:
               and is_package_name(entry[1]))
         table.append((entry[0], entry[1]))
     _need(len(set(table)) == len(table))
+    entries = []
+    _need(isinstance(doc["entry_table"], list))
+    for entry in doc["entry_table"]:
+        _need(isinstance(entry, list) and len(entry) == 2 and is_int(entry[0])
+              and 0 <= entry[0] < len(table) and isinstance(entry[1], str))
+        pk = table[entry[0]]
+        _need(state.release_of(pk, _version(pk[0], entry[1])) is not None)
+        entries.append((pk, state.entry(pk, entry[1])))
     for item, spec in zip(doc["deployments"], deployments):
-        _restore_deployment(state, state.deployments[spec["deployment_id"]], item, spec, table)
+        _restore_deployment(state, state.deployments[spec["deployment_id"]], item, spec, table, entries)
     _need(isinstance(doc["freezes"], list))
     for entry in doc["freezes"]:
         _need(isinstance(entry, list) and len(entry) == 4 and entry[0] in state.deployments)
@@ -375,7 +399,7 @@ def _packages_in(state, entries) -> dict:
     return packages
 
 
-def _restore_deployment(state, dep, item, spec, table) -> None:
+def _restore_deployment(state, dep, item, spec, table, entries) -> None:
     dep.packages = _packages_in(state, item["packages"])
     dep.last_scan_day = _day(item["last_scan_day"], nullable=True)
     for pk, (key, _) in dep.packages.items():
@@ -398,19 +422,15 @@ def _restore_deployment(state, dep, item, spec, table) -> None:
     last_day = -1
     for entry in item["scan_log"]:
         _need(isinstance(entry, list) and len(entry) == 3 and isinstance(entry[1], list)
-              and isinstance(entry[2], list) and len(entry[1]) % 2 == 0)
+              and isinstance(entry[2], list))
         day = _day(entry[0])
         _need(day >= last_day)
         last_day = day
         sets = []
-        flat = entry[1]
-        for i in range(0, len(flat), 2):
-            _need(is_int(flat[i]) and 0 <= flat[i] < len(table) and isinstance(flat[i + 1], str))
-            pk = table[flat[i]]
-            text = flat[i + 1]
-            _need(state.release_of(pk, _version(pk[0], text)) is not None)
-            sets.append(pk)
-            sets.append(state.entry(pk, text))
+        for n in entry[1]:
+            _need(is_int(n) and 0 <= n < len(entries))
+            sets.append(entries[n][0])
+            sets.append(entries[n][1])
         dels = []
         for n in entry[2]:
             _need(is_int(n) and 0 <= n < len(table) and table[n] in running)

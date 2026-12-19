@@ -63,14 +63,15 @@ with the versions and `via` they had, releases with `requires`) and imports the 
 | `versions.py` | the four ecosystems (plain, wren, heron, crane): grammar of each version text and a comparable key (equal key = the same version) |
 | `ui/` | the dashboard page and assets (written by the UI owner) |
 | `state.py`, `models.py` | in-memory state, the events that change it, records |
-| `exposure_index.py` | open exposures indexed by deployment and advisory, with per-fix-by buckets so the summary needs no rescan; every exposure ever opened is kept for `as_of` reads (past summaries are cached) |
+| `exposure_index.py` | open exposures indexed by deployment and advisory, with per-fix-by buckets so the summary needs no rescan, and the snapshots of those buckets that past summaries are read from |
+| `history.py` | reading the past: the exposures open at the end of a day, worked out from the scan logs |
 | `planner.py` | the daily plan (isolated: `plan_upgrades(state, day, slots)`): selection of bundles under the slots |
 | `bundles.py` | consistent sets of upgrades of one deployment (rule 3, third sentence) and their search |
 | `package_data.py` | per-package tables: bit masks of which advisories each released version is inside, weight sums, version buckets |
 | `closure.py` | the dependency-closure module of the test owner (a pure helper; the planner has its own search in `bundles.py`) |
 | `store.py` | the durable journal (append, fdatasync, atomic replace, torn-tail repair) |
 | `app.py` | the lock, state and journal together; replay at startup |
-| `snapshot.py` | export document (format 3), import of formats 1, 2 and 3 (format tag, digest, references, consistency) |
+| `snapshot.py` | export document (format 4), import of formats 1, 2, 3 and 4 (format tag, digest, references, consistency) |
 
 ## Durability
 
@@ -93,11 +94,25 @@ range bound or yank by an equivalent spelling (same key) is the same version.
 A release's `requires` is kept with the release. For each deployment the service keeps the graph
 of the *listed* requirements between the packages it runs; `via` of a package is the set of
 top-level packages that reach it (cycles are fine). It is recomputed whenever a scan changes what
-the deployment runs, and each exposure remembers the (version, via) it had on each day it changed.
+the deployment runs.
 
-`as_of` reads need no replay: deployments keep a log of criticality, windows and scans by day,
-every exposure ever opened keeps its opened and closed day and its states, and a summary for a past
-day is counted once and cached (a day before the highest accepted one cannot change any more).
+**History costs what changed, not what was scanned.** A scan is stored (in the journal, in memory
+and in the export) as the packages whose version text changed or went away; a scan that changes
+nothing costs a few bytes. Each deployment keeps its scan log, a full copy every 16 scans, and a
+timeline per package (the scans that changed it). Closed exposures are not kept at all:
+- the exposures open at the end of a past day are worked out from the scan log (the packages run
+  then, the advisories published by then that contain them, and each one's opened day from the
+  package's timeline; an imported deployment's exposures keep the opened days of the document);
+- the summary of a past day comes from a snapshot of the per-fix-by counts taken whenever the
+  highest accepted day moves (the fleet as it ended the days before the move);
+- a scan's answer is kept as a reference to the log (not the list), so a repeat of an old scan
+  returns what it returned then, with the criticality and windows of that time.
+
+Memory and the journal are therefore O(changed packages), restart replays the journal without
+holding it in memory, and the export (format 4) names each distinct package version once.
+Measured with 300 deployments x 30 packages: 54,000 daily scans of 3 changed packages: export
+0.36 s (12 MB), import 0.7 s, restart 0.5 s, 270 MB; 54,000 scans that change all 30 packages:
+export 0.3 s server side (18 MB), import 1.4 s, restart 1.0 s, 720 MB.
 
 ## Planner
 

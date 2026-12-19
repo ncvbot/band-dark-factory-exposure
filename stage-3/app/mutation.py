@@ -12,6 +12,7 @@ from .validation import idempotency_key
 
 
 COMPRESS_OVER = 300
+FINGERPRINT_KEPT = 32       # hex digits of a request's digest the store keeps (128 bits)
 
 
 def pack_body(text: str) -> str:
@@ -24,16 +25,18 @@ def pack_body(text: str) -> str:
 
 def scan_reference(dep, index: int) -> str:
     """What the store keeps of a scan's answer: not the list, which the scan log has, but where
-    to find it ("r:" and JSON: deployment, scan number, criticality, windows)."""
-    return "r:" + json.dumps([dep.deployment_id, index, dep.criticality, dep.windows],
-                             separators=(",", ":"))
+    to find it ("r|" and fields: deployment, scan number, criticality, windows)."""
+    return "r|%s|%d|%d|%s" % (dep.deployment_id, index, dep.criticality,
+                              ",".join(str(w) for w in dep.windows))
 
 
 def unpack_body(stored: str, state=None) -> str:
     if stored.startswith("z:"):
         return zlib.decompress(base64.b64decode(stored[2:])).decode("utf-8")
-    if stored.startswith("r:"):
-        dep_id, index, criticality, windows = json.loads(stored[2:])
+    if stored.startswith("r|"):
+        _, dep_id, index, criticality, windows = stored.split("|")
+        index, criticality = int(index), int(criticality)
+        windows = [int(w) for w in windows.split(",")]
         dep = state.deployments[dep_id]
         record = {"deployment_id": dep_id, "team_id": dep.team_id, "criticality": criticality,
                   "windows": windows,
@@ -60,7 +63,7 @@ def run(req, app, key, body, decide) -> Response:
     fp = fingerprint(req.method, req.path, body)
     prior = state.idem.get((scope, key))
     if prior is not None:
-        if prior[0] != fp:
+        if not fp.startswith(prior[0]):
             raise ApiError(409, "idempotency_key_reuse",
                            "the key was used for a different request")
         return Response(prior[1], unpack_body(prior[2], state))
@@ -73,7 +76,7 @@ def run(req, app, key, body, decide) -> Response:
     except ApiError as err:
         event, status, payload, kept = None, err.status, err.body(), None
     text = json.dumps(payload, separators=(",", ":"))
-    app.commit(event, [scope, key, fp, status, kept if kept is not None else pack_body(text)])
+    app.commit(event, [scope, key, fp[:FINGERPRINT_KEPT], status, kept if kept is not None else pack_body(text)])
     return Response(status, text)
 
 

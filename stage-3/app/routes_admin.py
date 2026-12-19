@@ -1,4 +1,5 @@
 """Health and the /_test/ endpoints: reset, export, import (spec sections 4 and 13)."""
+import gc
 import json
 
 from . import snapshot
@@ -58,14 +59,22 @@ def reset(req, app):
 
 @route("GET", r"/_test/export", None)
 def export(req, app):
-    return Response(200, snapshot.build(app.state))
+    gc.disable()                    # the document is built from long-lived records: nothing to collect
+    try:
+        return Response(200, snapshot.build(app.state))
+    finally:
+        gc.enable()
 
 
 @route("POST", r"/_test/import", None)
 def import_state(req, app):
-    doc = req.json_body()
+    gc.disable()
     try:
-        app.replace_all({"op": "import", "doc": doc})
-    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        raise validation_failed("not a state document of this service") from None
+        doc = req.json_body()
+        try:
+            app.replace_all({"op": "import", "doc": doc})
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            raise validation_failed("not a state document of this service") from None
+    finally:
+        gc.enable()
     return Response(204)
