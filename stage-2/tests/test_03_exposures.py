@@ -5,7 +5,7 @@ from conftest import *
 
 def test_release_response_and_conflict():
     r = rel("libz", "1.2.0", day=3)
-    assert r.status == 201 and r.json == {"release": {"package": "libz", "version": "1.2.0", "day": 3}}
+    assert r.status == 201 and r.json == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 3}}
     assert_err(rel("libz", "1.2.0", day=3), 409, "already_released")
     assert_err(rel("libz", "1.2.0", day=9), 409, "already_released")
     assert summary()["day"] == 3                 # refusal did not raise the day
@@ -18,7 +18,7 @@ def test_advisory_response_and_conflicts():
     b = {"advisory_id": "A1", "package": "libz", "ranges": rs, "severity": 75, "likelihood": 120, "day": 3}
     r = post("/advisories", FEED, b)
     assert r.status == 201
-    exp = {"advisory_id": "A1", "package": "libz", "ranges": rs, "severity": 75, "likelihood": 120, "published_day": 3, "exploited_day": None}
+    exp = {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": rs, "severity": 75, "likelihood": 120, "published_day": 3, "exploited_day": None}
     assert r.json == {"advisory": exp}
     assert get("/advisories/A1", OPS).json == {"advisory": exp}
     # package without any release is fine, duplicate id is refused (even different content, later day)
@@ -56,8 +56,8 @@ def test_exposure_opens_at_publication_for_current_runners():
     must(adv("A1", "libz", [("1.0.0", "1.2.0")], sev=75, day=6), 201)
     got = exp_list()
     assert got == [
-        {"deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0", "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False},
-        {"deployment_id": "d3", "advisory_id": "A1", "package": "libz", "version": "1.1.0", "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False}]
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False},
+        {"deployment_id": "d3", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.1.0", "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False}]
 
 
 def test_exposure_opens_at_scan_day():
@@ -199,7 +199,7 @@ def test_unknown_release_is_atomic():
     assert_err(scan("d1", [("libz", "1.0.0"), ("libx", "1.0.0")], 5), 409, "unknown_release")
     assert_err(scan("d1", [("libz", "1.0.1")], 5), 409, "unknown_release")
     d = dep_get("d1")
-    assert d["packages"] == [{"package": "libz", "version": "1.0.0"}] and d["last_scan_day"] == 1
+    assert d["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}] and d["last_scan_day"] == 1
     assert summary()["day"] == 1
 
 
@@ -208,8 +208,8 @@ def test_scan_response_and_packages_order():
     r = scan("d1", [("libz", "1.0.0"), ("liba", "2.0.0"), ("lib-b", "3.0.0"), ("lib9", "4.0.0")], 4)
     assert r.status == 200
     expected = {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3],
-                "packages": [{"package": "lib-b", "version": "3.0.0"}, {"package": "lib9", "version": "4.0.0"},
-                             {"package": "liba", "version": "2.0.0"}, {"package": "libz", "version": "1.0.0"}],
+                "packages": [{"ecosystem": "plain", "package": "lib-b", "version": "3.0.0"}, {"ecosystem": "plain", "package": "lib9", "version": "4.0.0"},
+                             {"ecosystem": "plain", "package": "liba", "version": "2.0.0"}, {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}],
                 "last_scan_day": 4}
     assert r.json == {"deployment": expected}
     assert get("/deployments/d1", T1).json == {"deployment": expected}
@@ -220,7 +220,7 @@ def test_scan_of_unknown_team_deployment_visible_to_owner_only():
     rels("libz", ["1.0.0"])
     must(scan("d3", {"libz": "1.0.0"}, 1), 200)
     assert_err(get("/deployments/d3", T1), 404, "not_found")
-    assert get("/deployments/d3", T2).json["deployment"]["packages"] == [{"package": "libz", "version": "1.0.0"}]
+    assert get("/deployments/d3", T2).json["deployment"]["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]
 
 
 def test_change_effects():
@@ -360,7 +360,7 @@ def test_team_isolation_in_exposures():
 def test_exposure_object_fields():
     _many_exposures(ids=("d1",), advs=("A1",))
     e = exp_list()[0]
-    assert set(e) == {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "exploited", "overdue"}
+    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by", "exploited", "overdue"}
     assert isinstance(e["exploited"], bool) and isinstance(e["overdue"], bool)
 
 

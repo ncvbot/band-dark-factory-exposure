@@ -17,7 +17,7 @@ def check_valid(day, slots, resp, m=None):
     assert p["day"] == day and p["slots"] == slots
     assert len(p["upgrades"]) <= slots
     for u in p["upgrades"]:
-        assert set(u) == {"deployment_id", "package", "version"}
+        assert set(u) == {"deployment_id", "ecosystem", "package", "version"}
 
 
 def test_plan_example_shape_and_nothing_changes():
@@ -31,7 +31,7 @@ def test_plan_example_shape_and_nothing_changes():
     got = sorted((u["deployment_id"], u["package"]) for u in p["upgrades"])
     assert got == [("d1", "libz"), ("d3", "libz")]
     for u in p["upgrades"]:
-        assert set(u) == {"deployment_id", "package", "version"}
+        assert set(u) == {"deployment_id", "ecosystem", "package", "version"}
         assert u["version"] in ("1.1.0", "1.2.0", "1.3.0", "1.5.0")        # released and newer than running
     after = (exp_list(), dep_get("d1"), dep_get("d3"), summary())
     assert after[:3] == before[:3]

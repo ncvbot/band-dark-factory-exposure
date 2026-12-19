@@ -1,6 +1,6 @@
 """Build a reference Model that mirrors the service state through the same API calls."""
 from conftest import *
-import model as refmodel
+import model2 as refmodel
 
 
 def fresh_model(w=None):

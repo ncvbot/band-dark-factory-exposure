@@ -105,7 +105,7 @@ def test_replay_scan_returns_first_body_not_current():
     must(scan("d1", [], 2), 200)
     s2 = scan("d1", [("libz", "1.0.0")], 1, key="KS1")
     assert (s2.status, s2.json) == (s1.status, s1.json)
-    assert s2.json["deployment"]["packages"] == [{"package": "libz", "version": "1.0.0"}]
+    assert s2.json["deployment"]["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]
     d = dep_get("d1")
     assert d["packages"] == [] and d["last_scan_day"] == 2           # replay changed nothing
 

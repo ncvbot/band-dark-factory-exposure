@@ -22,7 +22,7 @@ import uuid
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "reference"))
-import model as refmodel  # noqa: E402
+import model2 as refmodel  # noqa: E402
 
 BASE_URL = os.environ.get("EXPOSURE_BASE_URL", "http://127.0.0.1:8080")
 _u = urllib.parse.urlparse(BASE_URL)
@@ -140,8 +140,11 @@ def fresh(request):
 
 
 # ----------------------------------------------------------------- helpers
-def rel(pkg, ver, day=0, tok=FEED, key=AUTO):
-    return post("/releases", tok, {"package": pkg, "version": ver, "day": day}, key=key)
+def rel(pkg, ver, day=0, tok=FEED, key=AUTO, eco=None):
+    b = {"package": pkg, "version": ver, "day": day}
+    if eco is not None:
+        b["ecosystem"] = eco
+    return post("/releases", tok, b, key=key)
 
 
 def must(r, status):
@@ -149,22 +152,30 @@ def must(r, status):
     return r.json
 
 
-def rels(pkg, versions, day=0):
+def rels(pkg, versions, day=0, eco=None):
     for v in versions:
-        must(rel(pkg, v, day), 201)
+        must(rel(pkg, v, day, eco=eco), 201)
 
 
-def adv(aid, pkg, ranges, sev=50, lik=100, day=0, tok=FEED, key=AUTO):
+def adv(aid, pkg, ranges, sev=50, lik=100, day=0, tok=FEED, key=AUTO, eco=None):
     rs = [{"introduced": a, "fixed": b} for a, b in ranges]
-    return post("/advisories", tok, {"advisory_id": aid, "package": pkg, "ranges": rs,
-                                    "severity": sev, "likelihood": lik, "day": day}, key=key)
+    b = {"advisory_id": aid, "package": pkg, "ranges": rs, "severity": sev, "likelihood": lik, "day": day}
+    if eco is not None:
+        b["ecosystem"] = eco
+    return post("/advisories", tok, b, key=key)
+
+
+def _pk(p):
+    """(package, version) -> plain entry; (ecosystem, package, version) -> entry with ecosystem"""
+    if len(p) == 2:
+        return {"package": p[0], "version": p[1]}
+    return {"ecosystem": p[0], "package": p[1], "version": p[2]}
 
 
 def scan(dep, pkgs, day, tok=SCAN, key=AUTO):
     if isinstance(pkgs, dict):
         pkgs = list(pkgs.items())
-    return post("/deployments/%s/scans" % dep, tok,
-                {"day": day, "packages": [{"package": p, "version": v} for p, v in pkgs]}, key=key)
+    return post("/deployments/%s/scans" % dep, tok, {"day": day, "packages": [_pk(p) for p in pkgs]}, key=key)
 
 
 def exploit(aid, day, tok=FEED, key=AUTO):
@@ -175,6 +186,17 @@ def change(dep, day, tok=OPS, key=AUTO, **kw):
     b = {"day": day}
     b.update(kw)
     return post("/deployments/%s/changes" % dep, tok, b, key=key)
+
+
+def yank(pkg, ver, day, tok=FEED, key=AUTO, eco=None):
+    b = {"package": pkg, "version": ver, "day": day}
+    if eco is not None:
+        b["ecosystem"] = eco
+    return post("/yanks", tok, b, key=key)
+
+
+def freeze(dep, frm, until, day, tok=OPS, key=AUTO):
+    return post("/freezes", tok, {"deployment_id": dep, "from": frm, "until": until, "day": day}, key=key)
 
 
 def plan(day, slots, tok=OPS, key=AUTO):
