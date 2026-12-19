@@ -362,3 +362,23 @@ def test_exposure_object_fields():
     e = exp_list()[0]
     assert set(e) == {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "exploited", "overdue"}
     assert isinstance(e["exploited"], bool) and isinstance(e["overdue"], bool)
+
+
+def test_after_with_deployment_filter_other_deployment():
+    _many_exposures(ids=("d1", "d2"))
+    r = exposures(deployment_id="d1", after="d2/A1")      # everything of d1 sorts before the cursor
+    assert r == {"exposures": [], "has_more": False}
+    r = exposures(deployment_id="d2", after="d1/zzz")
+    assert len(r["exposures"]) == 6 and r["has_more"] is False
+
+
+def test_exposures_unaffected_by_other_packages_and_advisory_without_release():
+    must(adv("A1", "ghost", [(None, None)], day=0), 201)            # package has no release at all
+    rels("libz", ["1.0.0"])
+    must(scan("d1", {"libz": "1.0.0"}, 0), 200)
+    assert exp_list() == []
+    must(rel("ghost", "1.0.0", day=1), 201)
+    assert exp_list() == []                                          # releasing alone opens nothing
+    must(scan("d1", {"libz": "1.0.0", "ghost": "1.0.0"}, 2), 200)
+    e = exp_list()
+    assert len(e) == 1 and (e[0]["advisory_id"], e[0]["package"], e[0]["opened_day"]) == ("A1", "ghost", 2)

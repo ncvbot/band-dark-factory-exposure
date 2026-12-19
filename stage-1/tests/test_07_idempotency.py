@@ -206,3 +206,23 @@ def test_concurrent_replays_one_effect():
         res = list(ex.map(lambda _: plan(3, 2, key="CONCP"), range(32)))
     assert all(r.status == 201 for r in res)
     assert len({json.dumps(r.json, sort_keys=True) for r in res}) == 1
+
+
+def test_header_names_are_case_insensitive():
+    b = {"package": "libz", "version": "1.0.0", "day": 0}
+    r1 = call("POST", "/releases", None, b, key=None, headers={"authorization": "Bearer " + FEED, "idempotency-key": "lc-1"})
+    assert r1.status == 201, r1
+    r2 = call("POST", "/releases", None, b, key=None, headers={"AUTHORIZATION": "Bearer " + FEED, "IDEMPOTENCY-KEY": "lc-1"})
+    assert (r2.status, r2.json) == (201, r1.json)
+
+
+def test_key_with_unusual_but_valid_characters():
+    for i, k in enumerate(["a b", "k/1", "ключ", "k:1;2,3", "!@#$%^&*()", "~" * 10]):
+        try:
+            k.encode("latin-1")
+        except UnicodeEncodeError:
+            continue          # HTTP header values are latin-1 on the wire
+        r = post("/releases", FEED, {"package": "libz", "version": "1.%d.0" % i, "day": 0}, key=k)
+        assert r.status == 201, (k, r)
+        r2 = post("/releases", FEED, {"package": "libz", "version": "1.%d.0" % i, "day": 0}, key=k)
+        assert (r2.status, r2.json) == (201, r.json), k
