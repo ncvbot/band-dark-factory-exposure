@@ -56,6 +56,10 @@ API
   limit    maximum number of sets to return (default 1: the cheapest).
   max_size maximum number of upgrades in a returned set (default 8: sets above that are never useful for a plan and
            are not searched).
+  deepen   True (default): iterative deepening, cheapest sets first (exponential in the size of the answer when the
+           cheapest set is large).  False: one depth-first search to ``max_size``: the first consistent set found is
+           returned, not necessarily the smallest, but a long lock-step chain of 30 packages is found in about 30 nodes.
+           Exactness of "a set exists" holds for both (within ``max_size`` and ``budget``).
   budget   maximum number of search nodes (default 4000, about 20 ms in the worst case); when exhausted the sets
            found so far are returned (``find_sets`` then never lies about *what* it returns, only about completeness).
            Typical queries use < 50 nodes; only adversarial instances (hundreds of interchangeable-looking versions
@@ -117,11 +121,15 @@ class Deployment:
     """One deployment's running versions, upgrade candidates and requirements (see the module docstring)."""
 
     def __init__(self, running: Dict[Key, Version], candidates: Dict[Key, List[Version]],
-                 needs: Callable[[Key, Version], Sequence[Requirement]]) -> None:
+                 needs: Callable[[Key, Version], Sequence[Requirement]],
+                 cache: Optional[Dict[Tuple[Key, Version], tuple]] = None) -> None:
+        """``cache``: optional dict shared by several Deployment objects built over the same ``needs`` (the memo of
+        requirements per (key, version) does not depend on the deployment); ``candidates`` lists are not copied when
+        the caller promises not to mutate them (pass tuples/lists it owns)."""
         self.running = dict(running)
-        self.candidates = {k: list(v) for k, v in candidates.items()}
+        self.candidates = candidates
         self._needs = needs
-        self._ncache: Dict[Tuple[Key, Version], tuple] = {}
+        self._ncache: Dict[Tuple[Key, Version], tuple] = cache if cache is not None else {}
         self._reps: Optional[Dict[Key, List[Version]]] = None
         self._plist: Dict[Key, list] = {}
 
@@ -165,7 +173,7 @@ class Deployment:
         keys = set(self.running) | set(self.candidates)
         preds: Dict[Key, Dict[tuple, Callable[[Version], bool]]] = {}
         for k in keys:
-            vs = ([self.running[k]] if k in self.running else []) + self.candidates.get(k, [])
+            vs = ([self.running[k]] if k in self.running else []) + list(self.candidates.get(k, ()))
             for v in vs:
                 for dep, inside, ident in self.requirements(k, v):
                     preds.setdefault(dep, {}).setdefault(ident, inside)
@@ -188,6 +196,30 @@ class Deployment:
             self._reps[k] = out
         return out
 
+    def _viable(self, k: Key, v: Version, chosen: Dict[Key, Version], locked, base: Dict[Key, Version]) -> bool:
+        """forward check: moving ``k`` to ``v`` is not hopeless.  Its own requirements must hold now or be mendable
+        (the required package is not final yet and can move into range), and packages whose version is already final
+        (planned or chosen) must accept ``v``."""
+        for dep, inside, _ in self.requirements(k, v):
+            if dep in locked or dep in chosen:
+                x = chosen.get(dep, base.get(dep))
+                if x is None or not inside(x):
+                    return False
+            else:
+                x = base.get(dep)
+                if x is not None and inside(x):
+                    continue
+                if dep in self.candidates and any(inside(c) for c in self._classes(dep)):
+                    continue
+                return False
+        final = [x for x in locked if x != k] + [x for x in chosen if x != k]
+        for x in final:
+            xv = chosen.get(x, base.get(x))
+            for dep, inside, _ in self.requirements(x, xv):
+                if dep == k and not inside(v):
+                    return False
+        return True
+
     def _signature(self, key: Key, v: Version):
         """what the requirements of this deployment can tell about version ``v`` of ``key``: its own requirements and
         which of the ranges others demand of ``key`` contain it"""
@@ -197,7 +229,8 @@ class Deployment:
     # ------------------------------------------------------------------ search
     def find_sets(self, key: Key, targets: Sequence[Version], *, fixed: Optional[Dict[Key, Version]] = None,
                   accept: Optional[Callable[[Dict[Key, Version]], bool]] = None, limit: int = 1,
-                  max_size: Optional[int] = None, budget: Optional[int] = None) -> List[Tuple[Upgrade, ...]]:
+                  max_size: Optional[int] = None, budget: Optional[int] = None,
+                  deepen: bool = True) -> List[Tuple[Upgrade, ...]]:
         fixed = dict(fixed or {})
         if key in fixed or key not in self.running or key not in self.candidates or limit < 1:
             return []
@@ -246,6 +279,8 @@ class Deployment:
             if holder in self.candidates and holder not in locked and holder not in chosen:
                 options += [(holder, v) for v in self._classes(holder)]
             for k, v in options:
+                if not self._viable(k, v, chosen, locked, base):
+                    continue
                 nxt = dict(chosen)
                 nxt[k] = v
                 fs = frozenset(nxt.items())
@@ -256,7 +291,8 @@ class Deployment:
                     return True
             return False
 
-        for lim in range(1, max_size + 1):
+        rounds = range(1, max_size + 1) if deepen else (max_size,)
+        for lim in rounds:
             visited: set = set()
             for t in tlist:
                 if dfs({key: t}, lim, visited):

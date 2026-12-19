@@ -25,6 +25,7 @@ import heapq
 import time
 
 from .bundles import Budget, DepContext
+from .closure_fill import exact_fill
 from .package_data import PackageData
 
 POPULAR = 8               # most common best versions offered to every deployment of a package
@@ -257,4 +258,8 @@ def plan_upgrades(state, day: int, slots: int):
         again.run(extras)
         if again.total > plan.total:
             plan = again
-    return plan.upgrades
+    upgrades = plan.upgrades
+    if plan.taken_count() < slots:
+        # rule 4, exactly: nothing closable may be left while slots remain
+        upgrades = exact_fill(state, day, slots, upgrades, started)
+    return upgrades
