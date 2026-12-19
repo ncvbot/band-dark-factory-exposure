@@ -43,7 +43,7 @@ def test_every_response_is_durable_kill_after_each_step(svc):
     assert r.status == 200 and r.json["advisory"]["published_day"] == 2
     step(svc.p("/deployments/d1/scans", SCAN, {"day": 3, "packages": [{"package": "libz", "version": "1.0.0"}]}, key="s4"), 200)
     d = svc.g("/deployments/d1", T1).json["deployment"]
-    assert d["packages"] == [{"package": "libz", "version": "1.0.0"}] and d["last_scan_day"] == 3
+    assert d["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}] and d["last_scan_day"] == 3
     e = svc.g("/exposures", T1).json["exposures"]
     assert len(e) == 1 and (e[0]["opened_day"], e[0]["fix_by"]) == (3, 33)
     step(svc.p("/advisories/A1/exploited", FEED, {"day": 4}, key="s5"), 200)
@@ -56,7 +56,7 @@ def test_every_response_is_durable_kill_after_each_step(svc):
     step(svc.p("/plans", OPS, {"day": 6, "slots": 3}, key="s7"), 201)
     assert svc.p("/plans", OPS, {"day": 6, "slots": 3}).json["error"]["code"] == "already_planned"
     p = svc.p("/plans", OPS, {"day": 6, "slots": 3}, key="s7")       # replay after restart
-    assert p.status == 201 and p.json["plan"]["upgrades"] == [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]
+    assert p.status == 201 and p.json["plan"]["upgrades"] == [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0"}]
     step(svc.p("/tokens", OPS, {"team_id": "t1", "token": "t1-new", "day": 7}, key="s8"), 200)
     assert svc.g("/exposures", T1).status == 401
     assert svc.g("/exposures", "t1-new").status == 200

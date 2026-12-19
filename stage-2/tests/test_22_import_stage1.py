@@ -254,7 +254,7 @@ def test_imported_stage1_state_survives_kill9(svc, tag):
     svc.restart_hard()
     r2 = svc.p("/releases", S1_FEED_NEW, {"ecosystem": "crane", "package": "libz", "version": "1.0-1", "day": day}, key="after-import")
     assert (r2.status, r2.json) == (201, r.json)
-    assert svc.p("/releases", S1_FEED_NEW, {"ecosystem": "crane", "package": "libz", "version": "1.0", "day": day}, key="x2").json["error"]["code"] == "already_released"
+    assert svc.p("/releases", S1_FEED_NEW, {"ecosystem": "crane", "package": "libz", "version": "1.0-01", "day": day}, key="x2").json["error"]["code"] == "already_released"
 
 
 def read_state_on(svc):
