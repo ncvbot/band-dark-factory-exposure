@@ -1,146 +1,82 @@
-# Exposure stage 1 — rules and edge-case checklist (analyst-f)
+# Exposure stage 2 — rules and edge-case checklist (analyst-f)
 
-Derived from the written requirements only. `reference/model.py` is an executable
-version of everything below (`Model.handle(method, path, token, idem, body, query)`).
-Section numbers (§) refer to the stage-1 specification.
+Derived from the written stage-2 text (which continues stage 1). Stage-1 rules stay in force:
+see `stage-1/tests/RULES.md` (check order, roles, days, tokens, idempotency, exposures, plans, never-happen list).
+Executable form: `reference/eco_versions.py` (version grammars/orders), `reference/version_cases.py` (hand-derived
+valid / invalid / strictly-ascending chains / equal groups per ecosystem, self-checking), `reference/model2.py`
+(`Model.handle(method,path,token,idem,body,query)`, `plan_violations`, `baseline_plan`, `loss_after`, `slot_cost`).
 
-## 0. Check order (§4) — the FIRST failing step is the response
-1. token: missing / unknown / malformed `Authorization: Bearer` -> 401 `unauthenticated`
-2. role: known token not allowed -> 403 `forbidden` (even if the path id is unknown, even if body invalid)
-3. ids in the path: unknown -> 404 `not_found` (a team asking for another team's deployment -> 404, not 403)
-4. body: bad JSON / missing field / wrong type / out of range / unknown field (also nested) / missing or bad `Idempotency-Key` -> 422 `validation_failed`
-5. repeated key (§12): same key+same body -> first response replayed; same key + other body or other path -> 409 `idempotency_key_reuse`
-6. `stale_time` (§3): `day` < highest accepted day -> 409 `stale_time`
-7. state: 409 `already_released` / `already_exists` / `already_exploited` / `unknown_release` / `already_planned` / `token_taken`; 404 unknown team in `/tokens`
-Examples to test: no token + bad body = 401; team token on POST /releases + bad body = 403; scanner on unknown deployment path of `GET` = 403; unknown path id + bad body = 404; bad body + stale day = 422; reused key + stale day = 409 key_reuse; replay of an old accepted request after the day moved on = original 2xx (not stale); stale + already_released = stale_time.
+## 1. Ecosystems
+- values: `plain`, `wren`, `heron`, `crane`. `ecosystem` is OPTIONAL on a release, an advisory, each scan `packages` entry, a yank; absent = `plain`. Any other value (`"npm"`, `"PLAIN"`, `""`, `null`, `1`, `["plain"]`) -> 422.
+- package = (ecosystem, name). Same name in two ecosystems = two packages: separate releases, advisories, exposure, plan upgrades; one deployment may run both (and a scan may list `libz` in wren and in crane: NOT a duplicate; same (ecosystem,name) twice IS a duplicate -> 422, even if one entry omits `ecosystem` and the other says `plain`).
+- every record carries `ecosystem` beside `package`: release, yank, advisory, each deployment `packages[]` entry, each exposure, each plan upgrade. Always present (`"plain"` for stage-1 style requests).
+- deployment `packages` order: by ecosystem string, then package string (`crane/zlib` < `heron/aa` < `plain/a` < `wren/a`; `heron/lib-b` < `heron/lib9`? -> '-'(45) < '9'(57): compare as strings).
+- `GET /exposures?ecosystem=E`: only exposures of packages in E; combines with `deployment_id`, `limit`, `after`; has_more counts only filtered rows; `ecosystem=npm` -> 422 (also with a team token); order unchanged.
+- advisory in ecosystem E only exposes deployments running the package in E (not same name in another ecosystem). A release of `libz` in wren does not make `libz` exist in crane (scan of crane libz -> unknown_release).
 
-## 1. Roles (§5)
-| endpoint | allowed |
-|---|---|
-| POST /releases, POST /advisories, POST /advisories/{id}/exploited | feed |
-| POST /deployments/{id}/scans | scanner |
-| POST /deployments/{id}/changes, POST /tokens, POST /plans, GET /advisories/{id}, GET /summary | ops |
-| GET /deployments/{id}, GET /exposures | team (own only), ops |
-| /health, /_test/* | no token |
-Everybody else -> 403 (feed cannot GET advisories; team cannot GET /summary; ops cannot post releases/scans; scanner cannot change deployments…).
+## 2. Version grammars (each text <= 64 chars, else 422; "number" = 0|[1-9][0-9]{0,8})
+- **plain**: MAJOR.MINOR.PATCH numbers only.
+- **wren** `N.N.N[-pre][+build]`: pre/build = dot-separated NON-EMPTY identifiers of `[0-9A-Za-z-]`; an all-digit pre-release identifier must be a number (no leading zero, <= 9 digits: `1.0.0-01`, `-1234567890` invalid; `-0`, `-10` ok); build identifiers have NO number rule (`+001` ok, `+0123456789012` ok); empty pre (`1.4.0-`) / empty build (`1.4.0+`) / empty identifier (`a..b`) invalid; two `+` invalid; `-` allowed inside identifiers (`1.0.0-x-y`, `1.0.0--`).
+- **heron** `[E!]R[suffix]`: epoch number; release 1..5 numbers; suffix `a|b|rc` + number, or `.post`/`.dev` + number; nothing else (`1.0rc` no number, `1.0.post1.dev2`, `1.0+local`, `1.0-1`, `1.0.rc1`, `1.0post1`, `1.0A1`, 6 release parts: invalid; numbers in suffix also follow the number rule: `1.0rc01` invalid).
+- **crane** `[E:]upstream[-revision]`: epoch number; upstream starts with a digit; upstream/revision chars `[0-9A-Za-z.+~]`; every digit run <= 9 digits, leading zeros ALLOWED in runs (but NOT in the epoch); revision non-empty when `-` present; at most one `-` and one `:`; missing revision = `0`.
+- the same text may be valid in one ecosystem and invalid in another (`1.2.3-rc1` wren yes / plain no; `2.0` heron yes / plain no / wren no; `1.2` crane yes).
 
-## 2. Days (§3)
-- every state-changing request has `day` int >= 0 (bool, string, float, negative, missing -> 422).
-- highest accepted day starts 0 after reset; rises ONLY on a 200/201 response. Refusals (409 of any kind, 422, 404) never raise it.
-- `day == highest` is accepted. `day < highest` -> stale_time, nothing changes.
-- A window match is `day % 7 in windows`.
-- Plan day, scan day, change day, advisory/release/exploited day, token day all count.
-- GET /summary `day` = highest accepted day.
+## 3. Orders (see version_cases.py for the executable cases)
+- **plain**: component-wise numbers.
+- **wren** (note the differences from common semver practice, take them from the text): major.minor.patch first; a version WITHOUT pre-release is NEWER than one with; pre-releases compare identifier by identifier: numeric vs numeric as numbers, alphanumeric vs alphanumeric as strings (ASCII: `-` < digits < `A-Z` < `a-z`), **numeric is NEWER than alphanumeric** (`1.0.0-alpha.beta` < `1.0.0-alpha.1`, `1.0.0-a` < `1.0.0-0`); shorter prefix is older (`alpha` < `alpha.1`); build ignored (`1.0.0+x` same as `1.0.0`).
+- **heron**: epoch, then release as numbers with the shorter padded with zeros (`2.0` = `2.0.0` = `2.0.0.0.0`; `1.0.0.0.1` > `1.0`), then suffix order `.dev` < `a` < `b` < `rc` < none < `.post`, then the number (`1.0.dev9` < `1.0a0`; `1.0.post0` > `1.0`; `1.0.1.dev0` > `1.0.post9`; `1!0.1` > `9.9`).
+- **crane**: epoch, then upstream, then revision (missing = `0`). A part is split into alternating runs (non-digit run possibly empty, digit run possibly empty); runs compared in turn: digit runs as numbers (`010` = `10`, empty = 0), non-digit runs char by char with `~` < end-of-run < letters < `.` < `+` (letters by string order, `B` < `a`); a part that ends first is padded with empty runs, so `1.0` < `1.0.0` < `1.0.0.0.0` and `1.0~` < `1.0` < `1.0a` < `1.0.` < `1.0.1` < `1.0+`. `1.0` = `1.0-0` = `1.0-00` = `0:1.0`.
+- "same version" (neither older) can be written differently; every rule that talks about a released version means the same version, not the same text.
 
-## 3. Versions, ranges, names (§3)
-- version = `MAJOR.MINOR.PATCH`, each 0|[1-9][0-9]{0,8}. Reject: `01.0.0`, `1.0`, `1.0.0.0`, `1.0.0-rc1`, `v1.0.0`, ` 1.0.0`, `1.0.0\n`, `1000000000.0.0`, `-1.0.0`, `1.a.0`, empty, number, null (for release/scan version).
-- numeric compare: `1.10.0 > 1.9.0`, `2.0.0 > 1.999999999.999999999`.
-- range: `introduced` inclusive (null = -inf), `fixed` exclusive (null = +inf). Both keys REQUIRED (null allowed). Both versions -> introduced < fixed strictly (equal or reversed -> 422). 1..10 ranges (0 or 11 -> 422). Version is "inside" if inside ANY range.
-- package `^[a-z0-9][a-z0-9-]{0,63}$` (64 ok, 65 no, uppercase no, `_` no, leading `-` no). ids `^[A-Za-z0-9_.:-]{1,64}$`.
-- ordering of names/ids is plain string order (ASCII: `A10 < A2 < B < _x < a`; `d10 < d2`; `-` < `.` < digits < `:` < upper < `_` < lower).
+## 4. Same-version consequences (test with equivalent spellings)
+- release `2.0` then `2.0.0` (heron) / `1.0.0` then `1.0.0+b` (wren) / `1.0` then `1.0-0` (crane) -> 409 already_released; same for a text differing only in build metadata.
+- scan with an equivalent spelling of a released version -> OK (no unknown_release); the deployment record and the exposure keep the text AS SCANNED (latest scan wins, also when the new scan is only another spelling of the same version).
+- release record, ranges and plan upgrades keep the text as written by the request that gave them; a plan upgrade names the release as it was released (`2.0`, not `2.0.0`).
+- a range `introduced` equal (same version) to `fixed` written differently -> 422; both bounds checked in the advisory's ecosystem; a bound valid only in another ecosystem -> 422.
+- exposure open/close uses ecosystem order: wren `1.0.0-rc.1` is inside `[null, 1.0.0)`; heron `1.0.post1` is NOT inside `[null,1.0)`; crane `1.0~rc1` is inside `[null, 1.0)`.
+- an upgrade is "newer than running" in the ecosystem order; a release EQUAL (same version) to the running one is not an upgrade.
 
-## 4. Releases (§6)
-- 201 `{"release":{package,version,day}}`; same package+version again -> 409 already_released (state step, after stale); different version of same package fine; same version other package fine.
-- scan may only list released package+version (else 409 unknown_release, nothing changes).
+## 5. Plans with slots (rules 3 and 4 count slots)
+- slots taken = (#plain upgrades) + (#distinct (ecosystem, package, same-version) among wren/heron/crane upgrades). Upgrades of heron `libz` to `2.0` on d1,d2,d3 = 1 slot; to `2.1` on d4 = a second; crane `libz` `2.0` = a third; plain upgrades one slot each, even to the same version.
+- total slots taken <= `slots`; one upgrade per (deployment, ecosystem, package); `slots = 0` -> no upgrades (shared or not).
+- rule 4: fewer slots taken than `slots` only if no further allowed upgrade would close an open exposure. When `slots` are exhausted an upgrade that JOINS an already-planned (package, version) costs nothing and is still allowed: a plan that is full by slots but omits a joining closing upgrade is VALID (rule 4 only speaks of "fewer than slots"), the starting policy still adds it.
+- plan upgrade shape `{deployment_id, ecosystem, package, version}`; version text as released.
+- only released versions that are NOT yanked, strictly newer than the running version in the ecosystem order; deployment window `day % 7 in windows` and NOT frozen on the plan's day.
+- a yanked release is never an upgrade target from the yank on (a plan before the yank stays as it was); a scan may still report a yanked release (200, exposure may open on it); a yanked version is still "released" for scan/unknown_release and still in `already_released`.
+- starting policy (§14 adapted): candidates = open exposures on eligible deployments (window, not frozen) with a closing usable newer version; rank weight desc, deployment_id, advisory_id; walk to the END of the list (not stopping at `slots`); per (deployment,package) add the OLDEST usable version that closes that exposure and keeps the total slots <= `slots`; an exposure with no such version is passed over; the walk continues. `Model.baseline_plan`.
+- a plan changes nothing a deployment runs; exposures/summary identical before/after.
 
-## 5. Advisories (§7)
-- 201 echo with `published_day = day`, `exploited_day = null`, ranges echoed in order. Package need not have a release.
-- severity int 0..100, likelihood int 0..1000 (101 / 1001 / -1 / bool / float -> 422). Duplicate `advisory_id` -> 409 already_exists.
-- exploited: unknown advisory -> 404 (before body); body exactly `{day}`; sets `exploited_day = day`; second call -> 409 already_exploited; day < highest -> stale_time (the stale check precedes already_exploited).
-- GET /advisories/{id} ops only: 200 `{"advisory":{...}}`, unknown -> 404.
-- publication opens an exposure (opened_day = advisory `day`) for every deployment that CURRENTLY runs that package at a version inside a range. Deployments scanned later open at the scan day.
+## 6. Yanks (POST /yanks, feed)
+- body exactly `{ecosystem?, package, version, day}`; 200 `{"yank": {"ecosystem","package","version","day"}}` with `version` = the release AS RELEASED (yank `2.0.0` of released `2.0` answers `2.0`), `day` = request day.
+- check order: token -> role (only feed; ops/scanner/team 403) -> body (422: bad ecosystem/package/version for that ecosystem, extra field, missing field, missing/invalid Idempotency-Key) -> key replay/reuse -> stale_time -> state: `409 unknown_release` (never released, or a different ecosystem), `409 already_yanked` (also by an equivalent spelling).
+- yank raises the highest accepted day only on 200. Idempotent: replay returns the first response (also the refusal), key reuse with another body/path = 409 idempotency_key_reuse; survives restart/import.
+- yanking does not alter deployments, exposures, summary; yanking the only closing version makes the exposure un-closable for plans (plan may stay short, rule 4 does not apply to it).
+- a release can be yanked only once; an already yanked release cannot be released again (already_released).
 
-## 6. Scans and deployments (§8)
-- the package list REPLACES everything (empty list -> runs nothing; missing `packages` -> 422; entry with extra field -> 422; same package twice -> 422 even if one is unreleased; 422 beats 409 unknown_release).
-- response/GET: `packages` sorted by package name (string order), `last_scan_day` null before first scan, equals scan day after.
-- unknown_release leaves the previous scan intact (atomic: no partial update, no `last_scan_day` change).
-- changes: ops; body `{day, criticality?, windows?}` with at least one of the two (neither -> 422); criticality 1..5 int; windows non-empty list of distinct ints 0..6. Effects start immediately: record, GET, weights (risk), later plans. Open exposures keep `fix_by`/`opened_day`.
-- GET /deployments/{id}: team own, ops all; team other -> 404; unknown -> 404 (for ops) ; scanner/feed -> 403.
-- Nothing else changes what a deployment runs: plans, changes, advisories, token calls never alter `packages`.
+## 7. Freezes (POST /freezes, team (own) / ops)
+- body exactly `{deployment_id, from, until, day}`; `from` >= `day`, `until` >= `from`, all integers >= 0 (bool/float/str/negative -> 422; `from` < `day` -> 422; `until` < `from` -> 422; `from == until == day` ok). 201 `{"freeze": {deployment_id, from, until, day}}`.
+- roles: team and ops may; feed/scanner 403. A team's own deployment OK; another team's or unknown deployment -> 404 not_found (state step, after the body, key and stale checks — `deployment_id` is in the body, not the path). 422 beats 404.
+- needs Idempotency-Key as stage 1 (a team caller has its own key scope; ops its own); replay/reuse/stale rules as stage 1.
+- a deployment is frozen on every day from..until (inclusive) of each of its freezes (several, overlapping, adjacent); a plan for such a day has no upgrade of it whatever its windows; plans for days outside are unaffected; a freeze changes nothing else (exposures, scans, weights). A freeze accepted updates the highest day.
 
-## 7. Exposures (§9) — exact lifecycle
-- one open exposure per (deployment, advisory) while the deployment runs advisory.package at a version in any range.
-- opens: at advisory publication (opened_day = advisory day) or at the scan that starts it (opened_day = scan day). Version change inside the range (1.0.0 -> 1.1.0 both exposed) keeps the SAME exposure: opened_day and fix_by unchanged, `version` shows the new version.
-- closes: scan to a version outside all ranges, scan without the package, empty scan. It then disappears from GET /exposures and the summary.
-- scan that closes then a later scan that re-enters -> NEW exposure: opened_day = new scan day, new fix_by.
-- fix_by = opened_day + 7 (sev>=90) / 30 (70..89) / 90 (40..69) / 180 (<40). Boundaries: 90->7, 89->30, 70->30, 69->90, 40->90, 39->180, 0->180, 100->7.
-- fix_by never changes (criticality/window changes, exploit flag, new scans that keep it exposed).
-- exploited = advisory has exploited_day (any exposure of it, immediately after flagging).
-- overdue = highest accepted day > fix_by (strict: day == fix_by is NOT overdue). Evaluated at read time against the highest day.
-- GET /exposures: order by (deployment_id, advisory_id) string order. `limit` 1..500 default 100 (0, 501, `abc`, empty, `1.5`, `-1` -> 422). `after=<dep>/<adv>`: exposures strictly after that pair in order; the pair need not exist; malformed (`x`, `a/b/c`, `/b`, `a/`, `a b/c`) -> 422. `deployment_id` unknown or other team's (for team) -> 404. `has_more` true iff at least one more exposure exists after the page (exactly `limit` left -> false). A team sees only own deployments' exposures (never another team's, also not via `after`). Query validation errors for a team are 422 (not 403).
-- walking pages with limit=1,2,7 reproduces the full list with no duplicates/gaps.
+## 8. Import of a stage-1 export (POST /_test/import)
+- the stage-2 service also accepts a document produced by the FINAL stage-1 service (all packages plain): 204, quarter continues: tokens (rotated ones too), highest day (stale_time), releases (already_released), advisories (exploited too), scans, changes, plans (already_planned), exposures with their opened_day/fix_by/overdue evolving with later days, idempotency keys.
+- completed responses before the export are repeated EXACTLY as completed (same status, same body: stage-1 shaped, i.e. WITHOUT `ecosystem` fields) for same key+body; key reuse still 409; records read now carry `ecosystem: "plain"`.
+- after the import new stage-2 requests work on top (wren release of the same name as a plain package is a different package; plans take slots; yanks of imported releases; freezes of imported deployments).
+- tampered stage-1 documents (missing top-level key, wrong-typed value, scalar replaced by object, junk appended to a list, truncated JSON, reset-shaped body, `{}`) -> 422 validation_failed, nothing changes. A stage-2 export still round-trips; kill -9 after import keeps the imported state.
 
-## 8. Plans (§10, §1 rules 3, 4)
-- ops; body exactly `{day, slots}`, slots int 0..1000 (-1, 1001, bool, float -> 422). 201 `{"plan":{day,slots,upgrades}}`.
-- one plan per day: second request for same day (any other key) -> 409 already_planned; checked after stale (day < highest -> stale first).
-- plan day may jump ahead (day 40 when highest is 10) -> 201, highest becomes 40. A plan for a day with no eligible deployment is empty.
-- RULE 3: each upgrade: deployment's windows contain `day % 7`; deployment runs `package`; `version` is released and strictly newer than running; at most one per (deployment, package); total <= slots. `slots = 0` -> `[]`.
-- RULE 4: fewer than slots upgrades only if there is no further allowed (deployment, package, version) outside the plan that CLOSES an open exposure (package matches an open exposure's advisory whose ranges do not contain the version). Consequence: if closing upgrades exist and slots permit, the plan holds min(slots, #(deployment,package) pairs that have a closing released newer version) upgrades at least — never short-fills.
-- an upgrade to a version still inside the advisory range does not close it (e.g. exposed 1.0.0, range [1.0.0,1.5.0), released 1.1.0 and 1.6.0: 1.1.0 is allowed by rule 3 but does not close).
-- a plan changes nothing: deployments' packages, exposures, summary risk identical before/after (only `day` in summary may rise).
-- replay of the same key returns the same plan, even after later changes; plan for different day with same key -> key_reuse.
-- Windows after a change are used for later plans (change at day 20, plan day 21 uses new windows).
+## 9. Dashboard (GET /dashboard; implemented by analyst component S2-C in stage-2/app/ui, served by the service)
+- no token needed; 200 text/html; loads nothing from another host; uses `fetch` of GET /summary and GET /exposures?ecosystem=&limit=50 with `Authorization: Bearer <token>`.
+- testids: `dashboard-token`, `dashboard-open`, `dashboard-refresh`, `dashboard-error`, `summary-day|open-exposures|overdue|exploited-open|risk` (plain decimal integers), `exposures-ecosystem` (select: values `""`,`plain`,`wren`,`heron`,`crane`), `exposures` (children = rows), `exposure-{dep}/{adv}` + `-package` (`heron libz`), `-version`, `-due` (fix_by integer), `-state` (`exploited` | `overdue` | `open`).
+- before a successful open: no `summary-*`/`exposure-*` visible; wrong token (any non-ops: unknown, team, feed) -> `dashboard-error` visible with message and no fleet part shown (clear any earlier data); ops token shows 5 summary values equal to GET /summary and the first 50 exposures in order (ids with `. : - _`); `has_more` hint; choosing an ecosystem reloads with the filter; refresh keeps token and filter; responsive 375 px and desktop; ids escaped (no HTML injection through ids/packages/versions).
 
-## 9. Weight / risk / summary (§11)
-- weight(d) = criticality(d) * severity * (10 if exploited_day <= d else 1) * (5 if d > fix_by else 1); criticality is the deployment's current value (changes are never in the future because their day <= highest).
-- summary = `{day, open_exposures, overdue, exploited_open, risk}` at highest accepted day; empty fleet -> all 0, day 0 after reset. Severity 0 advisory: weight 0 but still an open exposure (counts in open_exposures).
-- exact arithmetic: max weight 5*100*10*5 = 25000 per exposure; 300 deployments x 600 advisories risk exceeds 32-bit? (25000 * 180000 = 4.5e9 > 2^31) — must not overflow, no float rounding.
-- quarter loss (§11) = sum over days of weights of exposures holding after that day's plan has been carried out (reference: `Model.plan_loss_after`, `analysis-f/sim.py`).
+## 10. Carried-forward stage-1 rules to re-verify (all stage-1 tests run unchanged except where shapes changed)
+- record shapes now include `ecosystem` (release, advisory, deployment packages, exposures, plan upgrades): stage-1 tests that compared whole records must expect `ecosystem: "plain"`.
+- check order, 401/403/404/422/409 order, stale_time semantics, replays incl. refusals and after restart, token rotation, pagination, summary/risk exactness, persistence (kill -9), 50 concurrent requests, 1 s limits at full volume (also one hot package with up to 3000 releases / 600 advisories x 10 ranges: version parsing/ordering of crane/wren/heron must be fast: cold plan < 1 s).
 
-## 10. Tokens (§5)
-- ops only; body `{token, day, team_id}` (team) — and for feed/scanner see ambiguity A1. `token` non-empty string. Unknown team -> 404 (state step). Response `{"token":{"team_id":..,"day":..}}`, never contains the token string.
-- after success: old token -> 401, new token acts as that caller (team: sees only that team's data; feed: can publish; scanner: can scan). Other callers unaffected.
-- `token_taken` (409) if the new token is held now or EVER held by ANY caller (initial reset tokens of teams/feed/scanner/ops, tokens rotated away, tokens of other teams, the same caller's own current or previous token, ops token). A rotated-away token can never be re-assigned.
-- refused rotation (token_taken, stale) changes nothing; old token still works.
-- idempotency keys of a caller survive its token rotation: feed publishes with key K, ops rotates feed token, new feed token replays K -> original 201.
-- replaying the rotation request (same key+body) after it succeeded returns the original 200, not `token_taken`.
-- reset clears token history (a token rotated away before a reset may be reused after it).
-
-## 11. Idempotency (§12)
-- header `Idempotency-Key` 1..200 chars required on POST releases/advisories/exploited/scans/changes/tokens/plans: missing, empty, 201 chars -> 422 (200 chars and 1 char ok).
-- scope = caller (feed, scanner, ops, team) not token and not path. Same key by two callers is independent.
-- same key + same JSON body (key order/whitespace irrelevant) + same path -> identical status+body, no second effect; includes refusals (409 already_released, 409 stale_time, 409 unknown_release, 409 token_taken, 409 already_exploited, 409 already_planned…).
-- same key + different body OR different path (even identical body) -> 409 idempotency_key_reuse; also when the first response was a refusal; scans of d1 vs d2 with same key/body -> reuse.
-- replay beats stale_time: first accepted at day 10, highest later 30, replay -> original 2xx. A stale refusal replays as stale even if highest has since fallen? (cannot fall) — replay after later days still returns the SAME stale_time body.
-- replay returns the FIRST body, not current state: scan replay after a later scan returns old deployment record and does not revert state; change replay likewise; plan replay returns old plan.
-- 422/401/403/404 are decided before the key lookup and do not consume the key (not tested for retention; ambiguous).
-- survives kill -9, container restart, export/import; reset clears keys.
-
-## 12. Reset / export / import (§4, §13)
-- reset: 204; body {teams[{team_id,token}], deployments[{deployment_id,team_id,criticality,windows}], feed_token, scanner_token, ops_token}; ids/tokens unique non-empty strings (tokens unique across ALL roles); criticality 1..5; windows non-empty distinct 0..6; team_id must be listed; unknown/missing field -> 422 and NOTHING changes (previous tokens, data still work). After reset: highest day 0, no releases/advisories/scans/plans/keys; old tokens unknown (401).
-- export: 200 JSON; import(export) -> 204 and the service behaves identically: tokens (incl. rotated ones, token history), highest day, releases, advisories (incl. exploited), scans, changes (criticality, windows), exposures with original opened_day/fix_by, plans (already_planned), key replays and key_reuse, stale_time.
-- import replaces ALL state (items created after the export disappear; tokens rotated after export revert).
-- import of non-JSON, `[]`, `{}`, `null`, the reset-shaped body, an export with a top-level key removed, an export with a top-level value of wrong type, an export with a leaf replaced by an object -> 422 and nothing changes. export after failed import equals the state before.
-- timeouts: reset/import 10 s, everything else 1 s.
-
-## 13. Persistence (§2)
-- every response sent is durable: after `kill -9` immediately after the response and restart, GET state equals and replays work: releases (409 on duplicate), advisories (exposures open), scans (packages, last_scan_day), changes, exploited, plans, rotated tokens (old 401, new works, history -> token_taken), highest day (stale_time), keys.
-- state after reset is persisted too (reset, kill -9, restart: reset state present).
-- /health 200 within 60 s of start.
-
-## 14. Concurrency (§1 intro, §2)
-- 50 in flight: N identical requests with same key -> all same response, one effect.
-- N same-release different keys -> exactly 1x201, rest 409 already_released. Same for advisory id (already_exists), exploited (already_exploited), plan day (already_planned), token string for two teams (token_taken).
-- concurrent scans of one deployment with different lists: final state equals exactly one list; exposures consistent with that list.
-- concurrent mixed days: acceptance respects the highest-day rule — afterwards `summary.day == max(accepted days)` and a request below it is stale; no 200/201 with day below a day accepted strictly before it (checked as: after completion, no accepted... see test).
-- reads during writes never 5xx or time out (<1 s).
-
-## 15. Limits (§2)
-20 teams, 300 deployments, 100 packages, 3000 releases, 600 advisories, 30 pkgs/deployment, 180 days; every call <= 1 s with 50 concurrent; reset/import <= 10 s; GET /exposures limit=500 <= 1 s.
-
-## 16. Never-happen list
-- highest accepted day never decreases; never rises on a non-2xx.
-- a refused request never changes state (stale, validation, 409s).
-- fix_by of an open exposure never changes.
-- plan never alters what a deployment runs; never upgrades outside windows, to unreleased/older/same version, a package not run, twice for one (deployment,package), or more than slots.
-- team never sees other team's deployment/exposure (404, not 403, not in lists).
-- token never echoed in responses; old token never works after rotation; a used token is never reassignable.
-- error body always exactly `{"error":{"code","message"}}`.
-- no 5xx anywhere on any input.
-
-## Ambiguities (decisions made; flagged to coordinator)
-- A1 `POST /tokens` body — RESOLVED from the stage-1 simulator (challenges/exposure/test/world_1.py `World.rotate`): a team is `{"team_id","token","day"}`; feed/scanner is `{"role": "feed" | "scanner","token","day"}`. Exactly one of `team_id` / `role`; `role` other than feed/scanner -> 422. Response (coordinator ruling): `{"token":{"team_id":X,"day":D}}` or `{"token":{"role":R,"day":D}}`; every other body shape is 422.
-- A2 header-validation placement: treated as the body step (after path ids, before key lookup).
-- A3 plan maximality (rule 4): "further upgrade" = an upgrade on a (deployment,package) pair not already in the plan.
-- A4 key fingerprint: path + canonical JSON body (key order ignored).
-- A5 unknown team in /tokens is a state-step 404 (after stale).
+## Ambiguities (choices made)
+- B1 freeze body validation is a 422 (`from < day`, `until < from`); unknown/foreign deployment 404 at the state step.
+- B2 `ecosystem=` (empty string) on GET /exposures: not tested (spec: every other value 422; the dashboard simply omits the parameter).
+- B3 a yank applies to the whole equivalence class of the named release; there is only ever one release per class.
+- B4 slot sharing is by (ecosystem, package, same version), across any number of deployments.
+- B5 an exposure whose only closing version is yanked/unreleased is simply open; the plan may be short.
