@@ -1,12 +1,12 @@
-# Exposure service — stage 2
+# Exposure service — stage 3
 
 Plain Python 3.12, standard library only (nothing is installed at build or run time).
 
 ## Build and start (Docker)
 
 ```sh
-docker build -t exposure-s2 stage-2
-docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-s2
+docker build -t exposure-s3 stage-3
+docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-s3
 ```
 
 `GET /health` answers `200` as soon as the process is up (well under a second). State is kept in
@@ -18,7 +18,7 @@ process. Mount a volume on `/data` to keep it across container re-creation.
 From the repository root:
 
 ```sh
-cd stage-2 && PORT=8080 DATA_DIR=/tmp/exposure-data python3 -m app.main
+cd stage-3 && PORT=8080 DATA_DIR=/tmp/exposure-data python3 -m app.main
 ```
 
 `PORT` is the listening port (default 8080) and `DATA_DIR` the state directory (default `/data`,
@@ -26,17 +26,26 @@ created when missing). Delete the directory to start from nothing.
 
 ## Data saved by an earlier stage
 
-**Taking in data saved by stage 1.** `GET /_test/export` of the final stage-1 service gives a
-JSON document; `POST /_test/import` of that document on this service restores it (`204`):
-every package becomes a `plain` package, the quarter continues from the exported day, and every
-response completed before the export (key, request fingerprint, status, body) is kept, so a
-retry with the same key and body returns it exactly as stage 1 sent it (without `ecosystem`
-fields). The stage-1 digest is checked first; a document with any change, a missing or extra
-key, or one this service did not produce is `422 validation_failed` and nothing changes. The
-service's own export (format version 2, adds ecosystems, yanks and freezes) imports the same way.
-There is no other way in: the journal of a stage-1 data directory is not read.
+`GET /_test/export` of the final stage-1 or stage-2 service gives a JSON document;
+`POST /_test/import` of that document on this service restores it (`204`). There is no other
+way in: the journal of an older data directory is not read.
 
-## Layout (`stage-2/app/`)
+- **From stage 1:** every package becomes a `plain` package; no yanks, no freezes.
+- **From stage 2:** ecosystems, yanks and freezes are kept.
+- In both cases releases require nothing, the quarter continues from the exported day, and every
+  response completed before the export (key, request fingerprint, status, body) is kept, so a retry
+  with the same key and body returns it exactly as the old service sent it (stage-1 shaped
+  answers carry no `ecosystem`, stage-2 shaped answers no `requires`).
+- The history before the document's day is not in it: `as_of` must be at least that day (earlier is
+  `422`). Exposures open at import keep their `opened_day` and `fix_by`; their `via` is computed
+  from what the deployments run.
+- The digest of the old format is checked first. A document with a change, a missing or extra key,
+  or one this service did not produce is `422 validation_failed` and nothing changes.
+
+This service's own export (format version 3) also carries the history (changes, scans, exposures
+with the versions and `via` they had, releases with `requires`) and imports the same way.
+
+## Layout (`stage-3/app/`)
 
 | File | Concern |
 |---|---|
@@ -49,15 +58,19 @@ There is no other way in: the journal of a stage-1 data directory is not read.
 | `routes_fleet.py` | scans, deployments, changes, freezes, exposures (`ecosystem` filter), summary, tokens |
 | `routes_ui.py` | `GET /dashboard` and its assets: static files of `app/ui/` (no token, nothing from another host) |
 | `routes_plans.py` | `POST /plans` |
+| `requirements.py` | what the packages a deployment runs require of each other: the graph, top-level packages, `via`, unmet requirements |
 | `validation.py` | field, name, id, ecosystem, version and range checks |
 | `versions.py` | the four ecosystems (plain, wren, heron, crane): grammar of each version text and a comparable key (equal key = the same version) |
 | `ui/` | the dashboard page and assets (written by the UI owner) |
 | `state.py`, `models.py` | in-memory state, the events that change it, records |
-| `exposure_index.py` | open exposures indexed by deployment and advisory, with per-fix-by buckets so the summary needs no rescan |
-| `planner.py` | the daily plan (isolated: `plan_upgrades(state, day, slots)`), built on per-package bit masks of which advisories each released version is inside |
+| `exposure_index.py` | open exposures indexed by deployment and advisory, with per-fix-by buckets so the summary needs no rescan; every exposure ever opened is kept for `as_of` reads (past summaries are cached) |
+| `planner.py` | the daily plan (isolated: `plan_upgrades(state, day, slots)`): selection of bundles under the slots |
+| `bundles.py` | consistent sets of upgrades of one deployment (rule 3, third sentence) and their search |
+| `package_data.py` | per-package tables: bit masks of which advisories each released version is inside, weight sums, version buckets |
+| `closure.py` | the dependency-closure module of the test owner (a pure helper; the planner has its own search in `bundles.py`) |
 | `store.py` | the durable journal (append, fdatasync, atomic replace, torn-tail repair) |
 | `app.py` | the lock, state and journal together; replay at startup |
-| `snapshot.py` | export document (format 2), import of format 2 and of stage-1 documents (format tag, digest, references, consistency) |
+| `snapshot.py` | export document (format 3), import of formats 1, 2 and 3 (format tag, digest, references, consistency) |
 
 ## Durability
 
@@ -75,15 +88,32 @@ ecosystem (crane keys are padded so a missing run equals an empty one); releases
 kept sorted by key, and records keep the text as the request wrote it. A release, scan entry,
 range bound or yank by an equivalent spelling (same key) is the same version.
 
+## Requirements, `via` and the past
+
+A release's `requires` is kept with the release. For each deployment the service keeps the graph
+of the *listed* requirements between the packages it runs; `via` of a package is the set of
+top-level packages that reach it (cycles are fine). It is recomputed whenever a scan changes what
+the deployment runs, and each exposure remembers the (version, via) it had on each day it changed.
+
+`as_of` reads need no replay: deployments keep a log of criticality, windows and scans by day,
+every exposure ever opened keeps its opened and closed day and its states, and a summary for a past
+day is counted once and cached (a day before the highest accepted one cannot change any more).
+
 ## Planner
 
-Candidates are (deployment, package) pairs on deployments whose windows include the day and that
-are not frozen on it, where some released, not yanked, newer version closes an open exposure.
-Each pair has a best version by net gain (closed weight minus the weight it would newly open on
-that day). Slots are spent greedily on groups: a plain pair alone (one slot), or one
-(package, version) of wren/heron/crane with every pair that profits from it (one slot for all).
-The group worth most is taken first. When slots remain at the end every unserved pair is
-served, so a plan is short only when nothing can close an exposure. Per package, one sweep over
-the range boundaries gives each released version a bit mask of the advisories it is inside and
-the sum of their base weights, so a cold plan at the full data volume (one package with 3000
-releases and 600 advisories of 10 ranges) takes under 0.1 s.
+Candidates are *bundles*: for a deployment that has a window on the day and is not frozen, a set of
+upgrades (released, not yanked, newer) anchored on a package with an open exposure moved to a
+version that closes it, plus whatever rule 3's third sentence needs (a required package moved into
+range, a package that requires the anchor moved to a release that accepts it). The search is
+breadth-first, so the fewest upgrades win; versions of a package are grouped into classes that
+behave the same for every requirement on it, and one per class is tried. A bundle's gain is the
+weight it removes minus the weight of exposures it would open, on the plan's day.
+
+Bundles needing the same new slots (a plain upgrade has its own; wren/heron/crane share one per
+package and version) form a unit; the unit worth most per slot is taken first, the served
+deployments' remaining bundles are marked stale and searched again only when about to be taken. When
+slots remain, rule 4 forces the best of what is left, losers included, while anything fits. A plan
+is also made a second way (sharing a slot only where it costs no deployment its best gain) when the
+first was quick, and the better one is kept. Searching is bounded (4000 states and 0.1 s per plan;
+after that only upgrades that need nothing else are looked for), so a plan stays well under a
+second even for hundreds of deployments with deep dependency chains.

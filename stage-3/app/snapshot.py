@@ -24,17 +24,22 @@ KEYS_V2 = (KEYS_V1 - {"digest"}) | {"yanks", "freezes", "digest"}
 KEYS = (KEYS_V2 - {"digest"}) | {"floor", "digest"}
 
 
-def _digest(doc: dict) -> str:
+def _canonical(doc: dict) -> str:
+    """The text the digest covers: the document without its digest, keys sorted, compact."""
     body = {k: v for k, v in doc.items() if k != "digest"}
-    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"))
-                          .encode("utf-8")).hexdigest()
+    return json.dumps(body, sort_keys=True, separators=(",", ":"))
+
+
+def _digest(doc: dict) -> str:
+    return hashlib.sha256(_canonical(doc).encode("utf-8")).hexdigest()
 
 
 def _packages(packages) -> list:
     return [[eco, name, packages[(eco, name)][1]] for eco, name in sorted(packages)]
 
 
-def build(state) -> dict:
+def build(state) -> str:
+    """The export document as JSON text (digest included)."""
     doc = {
         "format": FORMAT, "version": VERSION,
         "teams": [{"team_id": t, "token": state.team_tokens[t]} for t in sorted(state.team_tokens)],
@@ -56,13 +61,9 @@ def build(state) -> dict:
         "yanks": [[pk[0], pk[1], rel.text] for pk, rel in state.yanks],
         "freezes": [list(f) for f in state.freeze_log],
         "advisories": [a.to_json() for a in state.advisories.values()],
-        "exposures": [{"deployment_id": dep_id, "advisory_id": ex.advisory.advisory_id,
-                       "opened_day": ex.opened_day, "closed_day": ex.closed_day,
-                       "fix_by": ex.fix_by,
-                       "states": [[day, version, list(via)] for day, version, via in ex.states]}
-                      for dep_id in sorted(state.index.records)
-                      for ex in sorted(state.index.records[dep_id],
-                                       key=lambda e: (e.advisory.advisory_id, e.opened_day))],
+        "exposures": [[dep_id, ex.advisory.advisory_id, ex.opened_day, ex.closed_day, ex.fix_by,
+                       ex.states]
+                      for dep_id in state.index.records for ex in state.index.records[dep_id]],
         "plans": [{"day": p["day"], "slots": p["slots"],
                    "upgrades": [[u["deployment_id"], u["ecosystem"], u["package"], u["version"]]
                                 for u in p["upgrades"]]}
@@ -71,8 +72,8 @@ def build(state) -> dict:
         "floor": state.floor,
         "idem": [[scope, key, e[0], e[1], e[2]] for (scope, key), e in state.idem.items()],
     }
-    doc["digest"] = _digest(doc)
-    return doc
+    text = _canonical(doc)
+    return text[:-1] + ',"digest":"' + hashlib.sha256(text.encode("utf-8")).hexdigest() + '"}'
 
 
 def _need(condition, message="invalid state document"):
@@ -136,7 +137,8 @@ def _from_stage2(doc: dict) -> dict:
     for e in doc["exposures"]:
         pk = package_of[e["advisory_id"]]
         text = running[e["deployment_id"]][pk]
-        exposures.append(dict(e, closed_day=None, states=[[e["opened_day"], text, [pk[1]]]]))
+        exposures.append([e["deployment_id"], e["advisory_id"], e["opened_day"], None, e["fix_by"],
+                          [[e["opened_day"], text, [pk[1]]]]])
     out["exposures"] = exposures
     return out
 
@@ -327,18 +329,19 @@ def _restore_exposures(state, items):
                     expected.add((dep.deployment_id, adv.advisory_id))
     open_ids = set()
     for item in items:
-        _obj(item, ("deployment_id", "advisory_id", "opened_day", "closed_day", "fix_by",
-                    "states"))
-        _need(item["deployment_id"] in state.deployments and item["advisory_id"] in state.advisories)
-        dep = state.deployments[item["deployment_id"]]
-        adv = state.advisories[item["advisory_id"]]
-        opened = _day(item["opened_day"])
-        closed = _day(item["closed_day"], nullable=True)
-        _need(item["fix_by"] == opened + fix_by_offset(adv.severity))
+        _need(isinstance(item, list) and len(item) == 6)
+        dep_id, adv_id, opened, closed, fix_by, raw_states = item
+        _need(isinstance(dep_id, str) and isinstance(adv_id, str)
+              and dep_id in state.deployments and adv_id in state.advisories)
+        dep = state.deployments[dep_id]
+        adv = state.advisories[adv_id]
+        opened = _day(opened)
+        closed = _day(closed, nullable=True)
+        _need(fix_by == opened + fix_by_offset(adv.severity))
         _need(closed is None or closed >= opened)
         states = []
-        _need(isinstance(item["states"], list) and item["states"])
-        for entry in item["states"]:
+        _need(isinstance(raw_states, list) and raw_states)
+        for entry in raw_states:
             _need(isinstance(entry, list) and len(entry) == 3 and isinstance(entry[1], str)
                   and isinstance(entry[2], list) and all(isinstance(n, str) for n in entry[2]))
             states.append((_day(entry[0]), entry[1], list(entry[2])))

@@ -58,7 +58,7 @@ def reset(req, app):
 
 @route("GET", r"/_test/export", None)
 def export(req, app):
-    return reply(200, snapshot.build(app.state))
+    return Response(200, snapshot.build(app.state))
 
 
 @route("POST", r"/_test/import", None)

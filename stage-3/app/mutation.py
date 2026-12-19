@@ -2,11 +2,30 @@
 
 Order after the caller, path ids and body were checked: repeated key, stale_time, state.
 """
+import base64
 import json
+import zlib
 
 from .errors import ApiError, validation_failed
 from .router import Response, fingerprint
 from .validation import idempotency_key
+
+
+COMPRESS_OVER = 300
+
+
+def pack_body(text: str) -> str:
+    """A response body as the idempotency store keeps it: long ones compressed ("z:" and base64,
+    which no JSON body starts with), so that journal and export stay small."""
+    if len(text) <= COMPRESS_OVER:
+        return text
+    return "z:" + base64.b64encode(zlib.compress(text.encode("utf-8"), 1)).decode("ascii")
+
+
+def unpack_body(stored: str) -> str:
+    if stored.startswith("z:"):
+        return zlib.decompress(base64.b64decode(stored[2:])).decode("utf-8")
+    return stored
 
 
 def require_key(req) -> str:
@@ -29,7 +48,7 @@ def run(req, app, key, body, decide) -> Response:
         if prior[0] != fp:
             raise ApiError(409, "idempotency_key_reuse",
                            "the key was used for a different request")
-        return Response(prior[1], prior[2])
+        return Response(prior[1], unpack_body(prior[2]))
     try:
         if body["day"] < state.day:
             raise ApiError(409, "stale_time", "day is lower than the highest accepted day")
@@ -37,7 +56,7 @@ def run(req, app, key, body, decide) -> Response:
     except ApiError as err:
         event, status, payload = None, err.status, err.body()
     text = json.dumps(payload, separators=(",", ":"))
-    app.commit(event, [scope, key, fp, status, text])
+    app.commit(event, [scope, key, fp, status, pack_body(text)])
     return Response(status, text)
 
 
