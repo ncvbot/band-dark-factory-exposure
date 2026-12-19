@@ -191,6 +191,7 @@ class Run:
     def step(self, i):
         who, method, path, body = self.gen()
         key = None
+        replayed = who == "replay"
         if who == "replay":
             who, method, path, body, key = self.rnd.choice(self.keys)[:5]
             if self.rnd.random() < 0.25:
@@ -215,7 +216,7 @@ class Run:
         self.compare(i, who, method, path, body, key, r, st, mb)
         if method == "POST" and key and r.status in (200, 201):
             self.keys.append((who, method, path, body, key))
-        if method == "POST" and path == "/tokens" and r.status == 200:
+        if method == "POST" and path == "/tokens" and r.status == 200 and not replayed:
             self.tok[body["team_id"]] = body["token"]
 
     def compare(self, i, who, method, path, body, key, r, st, mb):
