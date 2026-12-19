@@ -176,7 +176,7 @@ class DepContext:
                 break
             if data.yanked[j] or (accepts is not None and not accepts(j)):
                 continue
-            sig = (data.signature(j), data.masks[j])
+            sig = (data.signature(j), data.masks[j], data.bucket(j))
             if sig not in seen:
                 seen[sig] = j
         ranked = sorted(seen.values(), key=lambda j: (-data.net_gain(pair, j), j))
@@ -235,7 +235,7 @@ class DepContext:
                 if not data.closes(pair.r, j):
                     continue
                 scanned += 1
-                sig = (data.masks[j], data.signature(j))
+                sig = (data.masks[j], data.signature(j), data.bucket(j))
                 if sig in classes:
                     continue
                 classes.add(sig)

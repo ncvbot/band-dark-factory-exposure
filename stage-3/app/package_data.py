@@ -6,7 +6,7 @@ or opens is  c * (S[r] + 4*W - (S[v] + 4*W(v)))  where S is the sum of base weig
 advisories a version is inside, W the base weight of the deployment's overdue exposures on the
 package and W(v) the part of it that v is still inside (overdue ones weigh five times).
 """
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 
 MAX_VISITS = 400          # versions examined per pair when it has overdue exposures
 
@@ -51,6 +51,15 @@ class PackageData:
         self.by_sum = sorted(range(n), key=self.sums.__getitem__)
         self.plain_best = {}
         self._sigs = {}
+        # Versions between two consecutive bounds of the ranges that other releases require of
+        # this package satisfy the same requirements: they form a bucket.
+        bounds = set()
+        for rng in state.incoming.get(pk, ()):
+            if rng.introduced is not None:
+                bounds.add(bisect_left(self.order, rng.introduced))
+            if rng.fixed is not None:
+                bounds.add(bisect_left(self.order, rng.fixed))
+        self.bounds = sorted(bounds)
 
     def _span(self, rng, n):
         lo = 0 if rng.introduced is None else bisect_left(self.order, rng.introduced)
@@ -70,6 +79,9 @@ class PackageData:
         if found is None:
             found = self._sigs[j] = tuple((name, r.introduced, r.fixed) for name, r in self.requires(j))
         return found
+
+    def bucket(self, j) -> int:
+        return bisect_right(self.bounds, j)
 
     def closes(self, r, j) -> bool:
         """Version j is newer than r, not yanked, and leaves some advisory r is inside."""

@@ -60,6 +60,7 @@ class State:
         self.deployment_ids = sorted(self.deployments)
         self.releases = {}          # package -> {version key: Release}
         self.release_order = {}     # package -> sorted version keys
+        self.incoming = {}          # package -> ranges that releases of other packages require of it
         self.yanks = []             # (package, release) in the order yanked
         self.freeze_log = []        # [deployment_id, from, until, day] in the order given
         self.advisories = {}
@@ -91,6 +92,9 @@ class State:
         key = _key(pk[0], ev["version"])
         requires = [(r["package"], _range(pk[0], r["range"])) for r in ev.get("requires", ())]
         self.releases.setdefault(pk, {})[key] = Release(ev["version"], ev["day"], requires)
+        for name, rng in requires:
+            self.incoming.setdefault((pk[0], name), []).append(rng)
+            self.option_cache.pop((pk[0], name), None)
         insort(self.release_order.setdefault(pk, []), key)
         self.option_cache.pop(pk, None)
 
