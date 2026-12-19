@@ -5,7 +5,7 @@ from conftest import *
 
 def test_release_response_and_conflict():
     r = rel("libz", "1.2.0", day=3)
-    assert r.status == 201 and r.json == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 3}}
+    assert r.status == 201 and r.json == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 3, "requires": []}}
     assert_err(rel("libz", "1.2.0", day=3), 409, "already_released")
     assert_err(rel("libz", "1.2.0", day=9), 409, "already_released")
     assert summary()["day"] == 3                 # refusal did not raise the day
@@ -56,8 +56,8 @@ def test_exposure_opens_at_publication_for_current_runners():
     must(adv("A1", "libz", [("1.0.0", "1.2.0")], sev=75, day=6), 201)
     got = exp_list()
     assert got == [
-        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False},
-        {"deployment_id": "d3", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.1.0", "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False}]
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "via": ["libz"], "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False},
+        {"deployment_id": "d3", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.1.0", "via": ["libz"], "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False}]
 
 
 def test_exposure_opens_at_scan_day():
@@ -360,7 +360,7 @@ def test_team_isolation_in_exposures():
 def test_exposure_object_fields():
     _many_exposures(ids=("d1",), advs=("A1",))
     e = exp_list()[0]
-    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by", "exploited", "overdue"}
+    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "via", "version", "opened_day", "fix_by", "exploited", "overdue"}
     assert isinstance(e["exploited"], bool) and isinstance(e["overdue"], bool)
 
 

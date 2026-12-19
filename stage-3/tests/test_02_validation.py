@@ -14,7 +14,7 @@ def test_good_versions_accepted_in_releases():
     for i, v in enumerate(GOOD_VERSIONS):
         r = rel("libz", v)
         assert r.status == 201, (v, r)
-        assert r.json == {"release": {"ecosystem": "plain", "package": "libz", "version": v, "day": 0}}
+        assert r.json == {"release": {"ecosystem": "plain", "package": "libz", "version": v, "day": 0, "requires": []}}
 
 
 @pytest.mark.parametrize("v", BAD_VERSIONS + [None])

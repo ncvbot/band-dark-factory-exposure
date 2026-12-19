@@ -22,7 +22,7 @@ import uuid
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "reference"))
-import model2 as refmodel  # noqa: E402
+import model3 as refmodel  # noqa: E402
 
 BASE_URL = os.environ.get("EXPOSURE_BASE_URL", "http://127.0.0.1:8080")
 _u = urllib.parse.urlparse(BASE_URL)
@@ -130,7 +130,7 @@ def reset(w=None):
 
 @pytest.fixture(autouse=True)
 def fresh(request):
-    if "svc" in request.fixturenames:
+    if "svc" in request.fixturenames or request.module.__name__.startswith("test_closure"):
         yield
         return
     r = call("GET", "/health")

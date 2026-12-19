@@ -31,11 +31,11 @@ def test_exposure_filter_bad_value_422(bad):
 
 def test_default_ecosystem_is_plain_and_records_carry_it():
     r = rel("libz", "1.0.0")
-    assert r.status == 201 and r.json == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0}}
+    assert r.status == 201 and r.json == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0, "requires": []}}
     r = rel("libz", "1.1.0", eco="plain")
     assert r.json["release"]["ecosystem"] == "plain"
     r = rel("libz", "2.0", eco="heron")
-    assert r.json == {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0}}
+    assert r.json == {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 0, "requires": []}}
     a = adv("A1", "libz", [(None, "1.1.0")], eco="plain").json["advisory"]
     assert a["ecosystem"] == "plain"
     a2 = adv("A2", "libz", [(None, "2.0")], eco="heron").json["advisory"]
