@@ -176,6 +176,22 @@ def test_scan_duplicate_beats_unknown_release():
     assert_err(scan("d1", [("libz", "9.0.0")], 0), 409, "unknown_release")
 
 
+def test_token_body_other_shapes_rejected():
+    for extra in ({"feed": True}, {"scanner": True}, {"feed": "feed"}, {"role": "feed", "team_id": "t1"},
+                  {"role": "feed", "feed": True}, {"role": "FEED"}, {"role": "ops"}):
+        b = dict(extra, token="shape-x", day=0)
+        assert_err(post("/tokens", OPS, b), 422, "validation_failed")
+    assert_err(get("/exposures", "shape-x"), 401, "unauthenticated")
+
+
+def test_token_response_shapes():
+    r = post("/tokens", OPS, {"team_id": "t2", "token": "shape-t", "day": 3})
+    assert r.status == 200 and r.json == {"token": {"team_id": "t2", "day": 3}}
+    for role, tok in (("feed", "shape-f"), ("scanner", "shape-s")):
+        r = post("/tokens", OPS, {"role": role, "token": tok, "day": 4})
+        assert r.status == 200 and r.json == {"token": {"role": role, "day": 4}}, r
+
+
 def test_token_body_validation():
     for b in [{"token": "x", "day": 0}, {"team_id": "t1", "day": 0}, {"team_id": "t1", "token": "x"},
               {"team_id": "t1", "token": "", "day": 0}, {"team_id": "t1", "token": 5, "day": 0},

@@ -208,9 +208,9 @@ def rotate_team(team, newtok, day, key=AUTO):
 
 
 # Body shape confirmed by the stage-1 simulator (challenges/exposure/test/world_1.py, World.rotate):
-# {"role": "feed" | "scanner", "token": ..., "day": ...}.  Other shapes are only fallbacks.
-FEED_SHAPES = [{"role": "feed"}, {"feed": True}]
-SCAN_SHAPES = [{"role": "scanner"}, {"scanner": True}]
+# {"role": "feed" | "scanner", "token": ..., "day": ...}.  Coordinator ruling: any other shape is 422.
+FEED_SHAPES = [{"role": "feed"}]
+SCAN_SHAPES = [{"role": "scanner"}]
 
 
 def rotate_service(kind, newtok, day, key=AUTO):
