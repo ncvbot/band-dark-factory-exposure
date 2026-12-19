@@ -24,12 +24,13 @@ is left, losers included, while anything fits.
 import heapq
 import time
 
-from .bundles import DepContext
+from .bundles import Budget, DepContext
 from .package_data import PackageData
 
 POPULAR = 8               # most common best versions offered to every deployment of a package
 LOWEST_SUM = 2            # cheapest versions (by S) offered as well
 SHARING_BUDGET = 0.2      # seconds after which no more shared targets are offered
+SECOND_TRY = 0.12         # a plan that took less than this is planned a second way as well
 
 
 def _package_data(state, pk) -> PackageData:
@@ -39,7 +40,7 @@ def _package_data(state, pk) -> PackageData:
     return data
 
 
-def _contexts(state, day):
+def _contexts(state, day, budget):
     """A context for every deployment that may be upgraded today and has an open exposure."""
     out = []
     data_of = lambda pk: _package_data(state, pk)          # noqa: E731
@@ -49,7 +50,7 @@ def _contexts(state, day):
         dep = state.deployments[dep_id]
         if day % 7 not in dep.window_days or dep.frozen_on(day):
             continue
-        out.append(DepContext(state, dep, day, data_of))
+        out.append(DepContext(state, dep, day, data_of, budget))
     return out
 
 
@@ -82,7 +83,10 @@ def _shared_targets(contexts, started):
 class Plan:
     """Units of bundles, the slots taken so far and the heap that orders the units."""
 
-    def __init__(self, contexts, slots):
+    def __init__(self, contexts, slots, strict=False):
+        self.strict = strict        # share a slot only when it costs no deployment its best gain
+        self.reserve = []           # bundles kept out of the units by `strict`
+        self.total = 0              # gain of the bundles served
         self.contexts = {c.dep_id: c for c in contexts}
         self.slots = slots
         self.taken = set()
@@ -91,14 +95,21 @@ class Plan:
         self.version = {}           # key -> counter, to drop stale heap entries
         self.heap = []
         self.upgrades = []
+        self.extras = {}
+
+    def taken_count(self):
+        return len(self.taken)
 
     # -- units ---------------------------------------------------------------------------
-    def add(self, bundle):
+    def add(self, bundle, touched):
+        if self.strict and bundle.gain < bundle.best:
+            self.reserve.append(bundle)
+            return
         key = bundle.groups - self.taken
         self.units.setdefault(key, []).append(bundle)
         for slot in key:
             self.by_slot.setdefault(slot, set()).add(key)
-        self._push(key)
+        touched.add(key)
 
     def _value(self, key):
         """(value, best positive bundle of each deployment) of a unit."""
@@ -111,17 +122,11 @@ class Plan:
     def _push(self, key):
         self.version[key] = self.version.get(key, 0) + 1
         value, best = self._value(key)
-        if best and len(key) <= self.slots - len(self.taken):
-            heapq.heappush(self.heap, (-value / max(len(key), 1) if key else float("-inf"),
-                                       tuple(sorted(map(str, key))), key, self.version[key]))
+        if best and len(self.taken | key) <= self.slots:
+            heapq.heappush(self.heap, (-value / max(len(key), 1), tuple(sorted(map(str, key))),
+                                       key, self.version[key]))
 
-    def retire(self, dep_id):
-        for bundles in self.units.values():
-            for b in bundles:
-                if b.dep_id == dep_id:
-                    b.alive = False
-
-    def rekey(self, new_slots):
+    def rekey(self, new_slots, touched):
         """Units that needed slots now taken need fewer: form them again."""
         keys = set()
         for slot in new_slots:
@@ -129,74 +134,127 @@ class Plan:
         moved = []
         for key in keys:
             moved.extend(b for b in self.units.pop(key, ()) if b.alive)
+            touched.discard(key)
             for slot in key:
                 if slot in self.by_slot:
                     self.by_slot[slot].discard(key)
         for b in moved:
-            self.add(b)
+            self.add(b, touched)
 
     # -- taking --------------------------------------------------------------------------
     def serve(self, bundle):
-        """Carry a bundle into the plan and give its deployment new bundles."""
+        """Carry a bundle into the plan."""
         ctx = self.contexts[bundle.dep_id]
         new_slots = bundle.groups - self.taken
         self.taken |= bundle.groups
-        ctx.apply(bundle)
+        self.total += bundle.gain
         for p, j in bundle.adds:
-            data = ctx.data_of(p)
-            self.upgrades.append((bundle.dep_id, p[0], p[1], data.texts[j]))
-        self.retire(bundle.dep_id)
+            self.upgrades.append((bundle.dep_id, p[0], p[1], ctx.data_of(p).texts[j]))
+        ctx.apply(bundle)
         if new_slots:
-            self.rekey(new_slots)
-        for b in ctx.bundles(self.extras):
-            self.add(b)
+            touched = set()
+            self.rekey(new_slots, touched)
+            for key in touched:
+                if key in self.units:
+                    self._push(key)
+
+    def _renew(self, bundle, touched):
+        """A stale bundle is searched again before it is taken; True if it is still good."""
+        ctx = self.contexts[bundle.dep_id]
+        for b in ctx.refresh(bundle, self.extras):
+            self.add(b, touched)
+        return False
 
     def run(self, extras):
         self.extras = extras
+        touched = set()
         for ctx in self.contexts.values():
             for b in ctx.bundles(extras):
-                self.add(b)
+                self.add(b, touched)
+        for key in touched:
+            self._push(key)
+        while len(self.taken) < self.slots:
+            self._drain()
+            if len(self.taken) >= self.slots or not self._sweep():
+                break
+        if len(self.taken) < self.slots:
+            self._forced()
+
+    def _drain(self):
         while self.heap and len(self.taken) < self.slots:
             negative, tiebreak, key, version = heapq.heappop(self.heap)
             if self.version.get(key) != version or key not in self.units:
                 continue
             value, best = self._value(key)
-            if not best:
+            if not best or len(self.taken | key) > self.slots:
                 continue
-            if len(key) > self.slots - len(self.taken):
-                continue
-            if -value / max(len(key), 1) != negative if key else False:
+            if -value / max(len(key), 1) != negative:
                 self._push(key)
                 continue
-            picked = sorted(best.values(), key=lambda b: b.dep_id)
-            for b in picked:
-                if b.alive and b.stamp == self.contexts[b.dep_id].stamp:
+            touched = set()
+            for b in sorted(best.values(), key=lambda b: b.dep_id):
+                if not b.alive:
+                    continue
+                if b.stale:
+                    self._renew(b, touched)
+                else:
                     self.serve(b)
-        if len(self.taken) < self.slots:
-            self._forced()
+            for k in touched:
+                if k in self.units:
+                    self._push(k)
+            self._push(key)
+
+    def _sweep(self):
+        """Deployments whose upgrades changed may now allow bundles for packages that had none."""
+        touched = set()
+        for ctx in self.contexts.values():
+            for b in ctx.regenerate_missing(self.extras):
+                self.add(b, touched)
+        for key in touched:
+            self._push(key)
+        return bool(touched)
 
     def _forced(self):
         """Rule 4: slots are left, so anything consistent that closes an exposure is added."""
         while len(self.taken) < self.slots:
-            room = self.slots - len(self.taken)
-            best = None
-            for bundles in self.units.values():
+            self._sweep()
+            heap = []
+            for bundles in list(self.units.values()) + [self.reserve]:
                 for b in bundles:
-                    if not b.alive or len(b.groups - self.taken) > room:
-                        continue
-                    rank = (-b.gain, b.dep_id, b.adds)
-                    if best is None or rank < best[0]:
-                        best = (rank, b)
-            if best is None:
+                    if b.alive:
+                        heap.append((-b.gain, b.dep_id, b.adds, id(b), b))
+            heapq.heapify(heap)
+            served = False
+            while heap and len(self.taken) < self.slots:
+                _, _, _, _, b = heapq.heappop(heap)
+                if not b.alive or len(self.taken | b.groups) > self.slots:
+                    continue
+                if b.stale:
+                    ctx = self.contexts[b.dep_id]
+                    for x in ctx.refresh(b, self.extras):
+                        heapq.heappush(heap, (-x.gain, x.dep_id, x.adds, id(x), x))
+                    continue
+                self.serve(b)
+                served = True
+                ctx = self.contexts[b.dep_id]
+                for x in ctx.regenerate_missing(self.extras):
+                    heapq.heappush(heap, (-x.gain, x.dep_id, x.adds, id(x), x))
+            if not served:
                 return
-            self.serve(best[1])
 
 
 def plan_upgrades(state, day: int, slots: int):
     if slots <= 0:
         return []
     started = time.monotonic()
-    contexts = _contexts(state, day)
+    contexts = _contexts(state, day, Budget())
+    extras = _shared_targets(contexts, started)
     plan = Plan(contexts, slots)
-    plan.run(_shared_targets(contexts, started))
+    plan.run(extras)
+    if time.monotonic() - started < SECOND_TRY and plan.taken_count() < slots + 1:
+        # Sharing can cost a deployment its best version; try again without that and keep the better.
+        again = Plan(_contexts(state, day, Budget()), slots, strict=True)
+        again.run(extras)
+        if again.total > plan.total:
+            plan = again
     return plan.upgrades
