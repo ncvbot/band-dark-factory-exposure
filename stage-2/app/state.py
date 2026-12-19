@@ -2,12 +2,13 @@
 
 Every state change is an event (a plain dict). `apply` is the only code that mutates state, and it
 is used both live (after the event is journaled) and when the journal is replayed.
+A package is the pair (ecosystem, name); versions are compared by their ecosystem's key.
 """
-from bisect import bisect_right, insort
+from bisect import bisect_left, insort
 
 from .exposure_index import ExposureIndex
-from .models import Advisory, Deployment
-from .versions import Range, format_version, parse_version
+from .models import Advisory, Deployment, Release
+from .versions import Range, parse_version
 
 ROLES = ("feed", "scanner", "ops")
 
@@ -20,6 +21,10 @@ class Caller:
         self.team_id = team_id
         # Idempotency keys belong to the caller, not to its token.
         self.scope = role if team_id is None else "team:" + team_id
+
+
+def _key(ecosystem, text):
+    return parse_version(ecosystem, text)
 
 
 class State:
@@ -46,11 +51,13 @@ class State:
             self.deployments[d["deployment_id"]] = Deployment(
                 d["deployment_id"], d["team_id"], d["criticality"], d["windows"])
         self.deployment_ids = sorted(self.deployments)
-        self.releases = {}          # package -> {version tuple: day}
-        self.release_order = {}     # package -> sorted version tuples
+        self.releases = {}          # package -> {version key: Release}
+        self.release_order = {}     # package -> sorted version keys
+        self.yanks = []             # (package, release) in the order yanked
+        self.freeze_log = []        # [deployment_id, from, until, day] in the order given
         self.advisories = {}
         self.advisories_by_package = {}
-        self.running = {}           # package -> {version tuple: set of deployment ids}
+        self.running = {}           # package -> {version key: set of deployment ids}
         self.index = ExposureIndex()
         self.plans = {}             # day -> plan dict
         self.day = 0
@@ -61,9 +68,8 @@ class State:
     def authenticate(self, token):
         return self.callers.get(token)
 
-    def newer_versions(self, package, version):
-        order = self.release_order.get(package, ())
-        return order[bisect_right(order, version):]
+    def release_of(self, pk, key):
+        return self.releases.get(pk, {}).get(key)
 
     # -- event dispatch ---------------------------------------------------------------
     def apply(self, ev: dict):
@@ -73,34 +79,46 @@ class State:
             self.day = day
 
     def _ev_release(self, ev):
-        version = parse_version(ev["version"])
-        package = ev["package"]
-        self.releases.setdefault(package, {})[version] = ev["day"]
-        insort(self.release_order.setdefault(package, []), version)
-        self.option_cache.pop(package, None)
+        pk = (ev["ecosystem"], ev["package"])
+        key = _key(pk[0], ev["version"])
+        self.releases.setdefault(pk, {})[key] = Release(ev["version"], ev["day"])
+        insort(self.release_order.setdefault(pk, []), key)
+        self.option_cache.pop(pk, None)
+
+    def _ev_yank(self, ev):
+        pk = (ev["ecosystem"], ev["package"])
+        release = self.releases[pk][_key(pk[0], ev["version"])]
+        release.yanked_day = ev["day"]
+        self.yanks.append((pk, release))
+        self.option_cache.pop(pk, None)
+
+    def _ev_freeze(self, ev):
+        self.deployments[ev["deployment_id"]].freezes.append((ev["from"], ev["until"]))
+        self.freeze_log.append([ev["deployment_id"], ev["from"], ev["until"], ev["day"]])
 
     def _ev_advisory(self, ev):
-        ranges = [Range(parse_version(r["introduced"]) if r["introduced"] is not None else None,
-                        parse_version(r["fixed"]) if r["fixed"] is not None else None)
-                  for r in ev["ranges"]]
-        adv = Advisory(ev["advisory_id"], ev["package"], ranges, ev["severity"],
-                       ev["likelihood"], ev["day"])
+        pk = (ev["ecosystem"], ev["package"])
+        ranges = [Range(None if r["introduced"] is None else _key(pk[0], r["introduced"]),
+                        None if r["fixed"] is None else _key(pk[0], r["fixed"]),
+                        r["introduced"], r["fixed"]) for r in ev["ranges"]]
+        adv = Advisory(ev["advisory_id"], pk, ranges, ev["severity"], ev["likelihood"], ev["day"])
         self.advisories[adv.advisory_id] = adv
-        self.advisories_by_package.setdefault(adv.package, []).append(adv)
-        self.option_cache.pop(adv.package, None)
-        for version, dep_ids in self.running.get(adv.package, {}).items():
-            if adv.contains(version):
+        self.advisories_by_package.setdefault(pk, []).append(adv)
+        self.option_cache.pop(pk, None)
+        for key, dep_ids in self.running.get(pk, {}).items():
+            if adv.contains(key):
                 for dep_id in dep_ids:
-                    self.index.open(self.deployments[dep_id], adv, version, ev["day"])
+                    dep = self.deployments[dep_id]
+                    self.index.open(dep, adv, dep.packages[pk][1], ev["day"])
 
     def _ev_exploited(self, ev):
         adv = self.advisories[ev["advisory_id"]]
         self.index.set_exploited(adv, ev["day"])
-        self.option_cache.pop(adv.package, None)
+        self.option_cache.pop(adv.pk, None)
 
     def _ev_scan(self, ev):
         dep = self.deployments[ev["deployment_id"]]
-        new = {p: parse_version(v) for p, v in ev["packages"]}
+        new = {(eco, name): (_key(eco, text), text) for eco, name, text in ev["packages"]}
         self.set_running(dep, new, ev["day"])
         dep.last_scan_day = ev["day"]
 
@@ -126,49 +144,44 @@ class State:
 
     def _ev_plan(self, ev):
         self.plans[ev["day"]] = {"day": ev["day"], "slots": ev["slots"],
-                                 "upgrades": [{"deployment_id": d, "package": p, "version": v}
-                                              for d, p, v in ev["upgrades"]]}
+                                 "upgrades": [{"deployment_id": d, "ecosystem": e, "package": p,
+                                               "version": v} for d, e, p, v in ev["upgrades"]]}
 
     # -- what a deployment runs -----------------------------------------------------------
     def set_running(self, dep: Deployment, new: dict, day: int):
         """Replace what `dep` runs and open or close its exposures accordingly."""
         old = dep.packages
-        changed = {p for p in old.keys() | new.keys() if old.get(p) != new.get(p)}
+        changed = set()
+        retexted = set()
+        for pk in old.keys() | new.keys():
+            before, after = old.get(pk), new.get(pk)
+            if before is None or after is None or before[0] != after[0]:
+                changed.add(pk)
+            elif before[1] != after[1]:
+                retexted.add(pk)
         dep_id = dep.deployment_id
-        for package in changed:
-            version = old.get(package)
-            if version is not None:
-                holders = self.running[package][version]
+        for pk in changed:
+            if pk in old:
+                holders = self.running[pk][old[pk][0]]
                 holders.discard(dep_id)
                 if not holders:
-                    del self.running[package][version]
-            version = new.get(package)
-            if version is not None:
-                self.running.setdefault(package, {}).setdefault(version, set()).add(dep_id)
+                    del self.running[pk][old[pk][0]]
+            if pk in new:
+                self.running.setdefault(pk, {}).setdefault(new[pk][0], set()).add(dep_id)
         dep.packages = new
-        open_now = self.index.of_deployment(dep_id)
-        for adv_id, ex in list(open_now.items()):
-            package = ex.advisory.package
-            if package in changed:
-                version = new.get(package)
-                if version is not None and ex.advisory.contains(version):
-                    ex.version = version
+        for adv_id, ex in list(self.index.of_deployment(dep_id).items()):
+            pk = ex.advisory.pk
+            if pk in changed:
+                if pk in new and ex.advisory.contains(new[pk][0]):
+                    ex.version = new[pk][1]
                 else:
                     self.index.close(ex)
-        open_now = self.index.of_deployment(dep_id)
-        for package in changed:
-            version = new.get(package)
-            if version is None:
+            elif pk in retexted:
+                ex.version = new[pk][1]
+        for pk in changed:
+            if pk not in new:
                 continue
-            for adv in self.advisories_by_package.get(package, ()):
-                if adv.advisory_id not in open_now and adv.contains(version):
-                    self.index.open(dep, adv, version, day)
-                    open_now = self.index.of_deployment(dep_id)
-
-    # -- helpers for responses ------------------------------------------------------------
-    def is_released(self, package, version) -> bool:
-        return version in self.releases.get(package, ())
-
-    @staticmethod
-    def version_text(version) -> str:
-        return format_version(version)
+            key, text = new[pk]
+            for adv in self.advisories_by_package.get(pk, ()):
+                if adv.contains(key) and adv.advisory_id not in self.index.of_deployment(dep_id):
+                    self.index.open(dep, adv, text, day)

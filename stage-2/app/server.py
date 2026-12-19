@@ -105,10 +105,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send(response)
 
     def _send(self, response: Response):
-        data = response.text.encode("utf-8") if response.status != 204 else b""
+        if response.status == 204:
+            data = b""
+        else:
+            data = response.raw if response.raw is not None else response.text.encode("utf-8")
         self.send_response(response.status)
         if response.status != 204:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", response.content_type)
+            if response.raw is not None:
+                self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if data:

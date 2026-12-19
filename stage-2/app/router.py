@@ -10,11 +10,13 @@ ROUTES = []
 
 
 class Response:
-    __slots__ = ("status", "text")
+    __slots__ = ("status", "text", "content_type", "raw")
 
-    def __init__(self, status: int, text: str = ""):
+    def __init__(self, status: int, text: str = "", content_type="application/json", raw=None):
         self.status = status
         self.text = text
+        self.content_type = content_type
+        self.raw = raw              # bytes, for static files
 
 
 def reply(status: int, payload) -> Response:

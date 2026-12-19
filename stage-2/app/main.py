@@ -2,7 +2,7 @@
 import os
 import sys
 
-from . import routes_admin, routes_feed, routes_fleet, routes_plans  # noqa: F401  (register routes)
+from . import routes_admin, routes_feed, routes_fleet, routes_plans, routes_ui  # noqa: F401  (register routes)
 from .app import App
 from .server import serve
 

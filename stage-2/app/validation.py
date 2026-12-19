@@ -5,7 +5,7 @@ Each validator returns the checked value or raises `validation_failed`.
 import re
 
 from .errors import validation_failed
-from .versions import Range, parse_version
+from .versions import ECOSYSTEMS, Range, parse_version
 
 PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
@@ -46,11 +46,23 @@ def identifier(value, name):
     return value
 
 
-def version_value(value, name="version"):
-    parsed = parse_version(value)
-    if parsed is None:
-        raise validation_failed(f"{name} is not a valid version")
-    return parsed
+def ecosystem_value(value):
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        raise validation_failed("ecosystem must be plain, wren, heron or crane")
+    return value
+
+
+def optional_ecosystem(body):
+    """The ecosystem of a record, `plain` when the request names none."""
+    return ecosystem_value(body["ecosystem"]) if "ecosystem" in body else "plain"
+
+
+def version_value(ecosystem, value, name="version"):
+    """The comparable key of a version of `ecosystem`."""
+    key = parse_version(ecosystem, value)
+    if key is None:
+        raise validation_failed(f"{name} is not a valid {ecosystem} version")
+    return key
 
 
 def criticality_value(value):
@@ -86,22 +98,22 @@ def check_fields(obj, required=(), optional=(), name="body"):
     return obj
 
 
-def range_value(value):
-    """One range of an advisory, as a `Range`."""
+def range_value(ecosystem, value):
+    """One range of an advisory in `ecosystem`, as a `Range`."""
     check_fields(value, required=("introduced", "fixed"), name="range")
     introduced = value["introduced"]
     fixed = value["fixed"]
-    first = None if introduced is None else version_value(introduced, "introduced")
-    last = None if fixed is None else version_value(fixed, "fixed")
+    first = None if introduced is None else version_value(ecosystem, introduced, "introduced")
+    last = None if fixed is None else version_value(ecosystem, fixed, "fixed")
     if first is not None and last is not None and not first < last:
         raise validation_failed("introduced must be older than fixed")
-    return Range(first, last)
+    return Range(first, last, introduced, fixed)
 
 
-def ranges_value(value):
+def ranges_value(ecosystem, value):
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise validation_failed("ranges must hold 1 to 10 ranges")
-    return [range_value(item) for item in value]
+    return [range_value(ecosystem, item) for item in value]
 
 
 def idempotency_key(value):

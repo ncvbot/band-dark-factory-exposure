@@ -1,53 +1,79 @@
-"""Plain records held in memory."""
-from .versions import format_version
+"""Plain records held in memory. A package is the pair (ecosystem, name)."""
+
+
+class Release:
+    __slots__ = ("text", "day", "yanked_day")
+
+    def __init__(self, text, day):
+        self.text = text            # the version as it was released
+        self.day = day
+        self.yanked_day = None
 
 
 class Deployment:
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "window_days",
-                 "packages", "last_scan_day")
+                 "packages", "last_scan_day", "freezes")
 
     def __init__(self, deployment_id, team_id, criticality, windows):
         self.deployment_id = deployment_id
         self.team_id = team_id
         self.criticality = criticality
         self.set_windows(windows)
-        self.packages = {}          # package name -> version tuple
+        self.packages = {}          # (ecosystem, name) -> (version key, version text as scanned)
         self.last_scan_day = None
+        self.freezes = []           # (from, until) of every freeze
 
     def set_windows(self, windows):
         self.windows = list(windows)
         self.window_days = frozenset(windows)
 
+    def frozen_on(self, day: int) -> bool:
+        for first, last in self.freezes:
+            if first <= day <= last:
+                return True
+        return False
+
+    def package_records(self, packages=None):
+        packages = self.packages if packages is None else packages
+        return [{"ecosystem": eco, "package": name, "version": packages[(eco, name)][1]}
+                for eco, name in sorted(packages)]
+
     def to_json(self) -> dict:
         return {"deployment_id": self.deployment_id, "team_id": self.team_id,
                 "criticality": self.criticality, "windows": list(self.windows),
-                "packages": [{"package": p, "version": format_version(self.packages[p])}
-                             for p in sorted(self.packages)],
-                "last_scan_day": self.last_scan_day}
+                "packages": self.package_records(), "last_scan_day": self.last_scan_day}
 
 
 class Advisory:
-    __slots__ = ("advisory_id", "package", "ranges", "severity", "likelihood",
+    __slots__ = ("advisory_id", "pk", "ranges", "severity", "likelihood",
                  "published_day", "exploited_day")
 
-    def __init__(self, advisory_id, package, ranges, severity, likelihood, published_day,
+    def __init__(self, advisory_id, pk, ranges, severity, likelihood, published_day,
                  exploited_day=None):
         self.advisory_id = advisory_id
-        self.package = package
+        self.pk = pk
         self.ranges = ranges
         self.severity = severity
         self.likelihood = likelihood
         self.published_day = published_day
         self.exploited_day = exploited_day
 
-    def contains(self, version: tuple) -> bool:
+    @property
+    def ecosystem(self):
+        return self.pk[0]
+
+    @property
+    def package(self):
+        return self.pk[1]
+
+    def contains(self, key) -> bool:
         for rng in self.ranges:
-            if rng.contains(version):
+            if rng.contains(key):
                 return True
         return False
 
     def to_json(self, exploited_day=...) -> dict:
-        return {"advisory_id": self.advisory_id, "package": self.package,
+        return {"advisory_id": self.advisory_id, "ecosystem": self.pk[0], "package": self.pk[1],
                 "ranges": [r.to_json() for r in self.ranges],
                 "severity": self.severity, "likelihood": self.likelihood,
                 "published_day": self.published_day,
@@ -60,7 +86,7 @@ class Exposure:
     def __init__(self, deployment, advisory, version, opened_day, fix_by):
         self.deployment = deployment
         self.advisory = advisory
-        self.version = version
+        self.version = version      # text, as the latest scan wrote it
         self.opened_day = opened_day
         self.fix_by = fix_by
 
@@ -82,7 +108,8 @@ class Exposure:
     def to_json(self, highest_day: int) -> dict:
         return {"deployment_id": self.deployment.deployment_id,
                 "advisory_id": self.advisory.advisory_id,
-                "package": self.advisory.package, "version": format_version(self.version),
+                "ecosystem": self.advisory.pk[0], "package": self.advisory.pk[1],
+                "version": self.version,
                 "opened_day": self.opened_day, "fix_by": self.fix_by,
                 "exploited": self.advisory.exploited_day is not None,
                 "overdue": highest_day > self.fix_by}

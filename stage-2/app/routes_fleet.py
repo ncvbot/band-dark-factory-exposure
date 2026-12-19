@@ -4,9 +4,10 @@ import re
 from .errors import ApiError, not_found, validation_failed
 from .mutation import require_key, run
 from .router import query_params, reply, route
-from .validation import (check_fields, criticality_value, day_value, is_identifier,
-                         object_value, package_name, version_value, windows_value)
-from .versions import format_version
+from .validation import (check_fields, criticality_value, day_value, ecosystem_value,
+                         int_in, is_identifier, object_value, optional_ecosystem, package_name,
+                         version_value, windows_value)
+from .versions import ECOSYSTEMS
 
 
 def _deployment_for(req, app):
@@ -32,26 +33,28 @@ def post_scan(req, app):
         raise validation_failed("packages must be a list")
     running = {}
     for item in body["packages"]:
-        check_fields(item, required=("package", "version"), name="package entry")
+        check_fields(item, required=("package", "version"), optional=("ecosystem",),
+                     name="package entry")
+        ecosystem = optional_ecosystem(item)
         name = package_name(item["package"])
-        version = version_value(item["version"])
-        if name in running:
+        key = version_value(ecosystem, item["version"])
+        if (ecosystem, name) in running:
             raise validation_failed("a package is listed twice")
-        running[name] = version
-    key = require_key(req)
+        running[(ecosystem, name)] = (key, item["version"])
+    idem = require_key(req)
 
     def decide(state, body):
-        for name, version in running.items():
-            if not state.is_released(name, version):
-                raise ApiError(409, "unknown_release", f"{name} {format_version(version)} is not released")
-        packages = [[p, format_version(running[p])] for p in sorted(running)]
+        for pk, (key, text) in running.items():
+            if state.release_of(pk, key) is None:
+                raise ApiError(409, "unknown_release",
+                               f"{pk[0]} {pk[1]} {text} is not released")
         record = dep.to_json()
-        record["packages"] = [{"package": p, "version": v} for p, v in packages]
+        record["packages"] = dep.package_records(running)
         record["last_scan_day"] = body["day"]
         event = {"op": "scan", "deployment_id": dep.deployment_id, "day": body["day"],
-                 "packages": packages}
+                 "packages": [[eco, name, running[(eco, name)][1]] for eco, name in sorted(running)]}
         return event, 200, {"deployment": record}
-    return run(req, app, key, body, decide)
+    return run(req, app, idem, body, decide)
 
 
 @route("POST", r"/deployments/([^/]*)/changes", ("ops",))
@@ -80,7 +83,8 @@ def post_change(req, app):
 
 @route("GET", r"/exposures", ("team", "ops"))
 def get_exposures(req, app):
-    params = query_params(req.query, ("deployment_id", "limit", "after"))
+    params = query_params(req.query, ("deployment_id", "limit", "after", "ecosystem"))
+    ecosystem = ecosystem_value(params["ecosystem"]) if "ecosystem" in params else None
     limit = 100
     if "limit" in params:
         text = params["limit"]
@@ -101,7 +105,7 @@ def get_exposures(req, app):
         if dep is None or (team_id is not None and dep.team_id != team_id):
             raise not_found("no such deployment")
     rows = state.index.page(state.deployment_ids, team_id, state.deployments, deployment_id,
-                            after, limit)
+                            after, limit, ecosystem)
     return reply(200, {"exposures": [ex.to_json(state.day) for ex in rows[:limit]],
                        "has_more": len(rows) > limit})
 
@@ -141,3 +145,24 @@ def post_token(req, app):
             who = {"team_id": body["team_id"]}
         return event, 200, {"token": {**who, "day": body["day"]}}
     return run(req, app, key, body, decide)
+
+
+@route("POST", r"/freezes", ("team", "ops"))
+def post_freeze(req, app):
+    body = req.json_body()
+    check_fields(body, required=("deployment_id", "from", "until", "day"))
+    if not isinstance(body["deployment_id"], str):
+        raise validation_failed("deployment_id must be a string")
+    day_value(body["day"])
+    first = int_in(body["from"], body["day"], None, "from")
+    int_in(body["until"], first, None, "until")
+    idem = require_key(req)
+
+    def decide(state, body):
+        dep = state.deployments.get(body["deployment_id"])
+        if dep is None or (req.caller.role == "team" and dep.team_id != req.caller.team_id):
+            raise not_found("no such deployment")
+        freeze = {"deployment_id": dep.deployment_id, "from": body["from"],
+                  "until": body["until"], "day": body["day"]}
+        return dict(freeze, op="freeze"), 201, {"freeze": freeze}
+    return run(req, app, idem, body, decide)

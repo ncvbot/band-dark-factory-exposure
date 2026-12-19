@@ -80,7 +80,7 @@ class ExposureIndex:
         return {"day": day, "open_exposures": total, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
 
-    def page(self, deployment_ids, team_id, deployments, deployment_id, after, limit):
+    def page(self, deployment_ids, team_id, deployments, deployment_id, after, limit, ecosystem=None):
         """Up to limit+1 open exposures in (deployment_id, advisory_id) order after `after`."""
         out = []
         if deployment_id is not None:
@@ -101,6 +101,8 @@ class ExposureIndex:
             elif after is not None and dep_id < after[0]:
                 continue
             for adv_id in ids[first:]:
+                if ecosystem is not None and exposures[adv_id].advisory.pk[0] != ecosystem:
+                    continue
                 out.append(exposures[adv_id])
                 if len(out) > limit:
                     return out
