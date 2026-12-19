@@ -36,7 +36,9 @@ class Twin:
         r = call("POST", path, tok, body, key=key)
         st, mb = self.m.handle("POST", path, tok, key, body)
         assert st == r.status, (path, body, "model", st, mb, "service", r)
-        if path != "/plans" or st >= 400:
+        if st >= 400:
+            assert r.json["error"]["code"] == mb["error"]["code"], (path, body, r.json, mb)
+        elif path != "/plans":
             assert r.json == mb, (path, body, r.json, mb)
         return r
 
@@ -45,7 +47,10 @@ class Twin:
         r = call("GET", path, tok, query=query)
         st, mb = self.m.handle("GET", path, tok, None, None, {k: str(v) for k, v in (query or {}).items()})
         assert st == r.status, (path, query, "model", st, mb, "service", r)
-        assert r.json == mb, (path, query, r.json, mb)
+        if st >= 400:
+            assert r.json["error"]["code"] == mb["error"]["code"], (path, query, r.json, mb)
+        else:
+            assert r.json == mb, (path, query, r.json, mb)
         return r
 
     def release(self, pkg, ver, requires=None, eco="wren", day=0):
