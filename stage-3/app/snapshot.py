@@ -2,9 +2,9 @@
 
 The document is the service's own: a format tag, every kind of record, and a digest over all of
 it. Import also takes the documents of the stage-1 service (format version 1, every package
-plain) and of the stage-2 service (format version 2, releases require nothing): the digest is
-checked as that stage made it, then the document is brought to the current shape and restored like
-any other. An imported document ends a day, `floor`: the past before it cannot be read with
+plain), of the stage-2 service (format version 2, releases require nothing) and of this service's
+earlier format (version 3, whole scan lists): the digest is checked as that format made it, then
+the document is brought to the current shape and restored like any other. An imported document ends a day, `floor`: the past before it cannot be read with
 `as_of`. Import checks structure, references and consistency; a document that fails any check
 raises ValueError and nothing is changed.
 """
@@ -12,16 +12,17 @@ import hashlib
 import json
 
 from . import requirements
-from .models import fix_by_offset
+from .models import CHECKPOINT
 from .validation import is_identifier, is_int, is_package_name
 from .versions import ECOSYSTEMS, parse_version
 
 FORMAT = "exposure-state"
-VERSION = 3
+VERSION = 4
 KEYS_V1 = {"format", "version", "teams", "feed_token", "scanner_token", "ops_token", "held_tokens",
            "deployments", "releases", "advisories", "exposures", "plans", "day", "idem", "digest"}
 KEYS_V2 = (KEYS_V1 - {"digest"}) | {"yanks", "freezes", "digest"}
-KEYS = (KEYS_V2 - {"digest"}) | {"floor", "digest"}
+KEYS_V3 = (KEYS_V2 - {"digest"}) | {"floor", "digest"}
+KEYS = (KEYS_V3 - {"digest"}) | {"summaries", "package_table", "digest"}
 
 
 def _canonical(doc: dict) -> str:
@@ -38,8 +39,23 @@ def _packages(packages) -> list:
     return [[eco, name, packages[(eco, name)][1]] for eco, name in sorted(packages)]
 
 
+def _scan_log(dep, number) -> list:
+    """What each scan changed, with packages as their number in the document's package table:
+    [day, [package, version, package, version, ...], [package, ...]]."""
+    out = []
+    for day, sets, dels in dep.scan_log:
+        flat = []
+        for i in range(0, len(sets), 2):
+            flat.append(number[sets[i]])
+            flat.append(sets[i + 1][1])
+        out.append([day, flat, [number[pk] for pk in dels]])
+    return out
+
+
 def build(state) -> str:
     """The export document as JSON text (digest included)."""
+    table = sorted(state.releases)
+    number = {pk: i for i, pk in enumerate(table)}
     doc = {
         "format": FORMAT, "version": VERSION,
         "teams": [{"team_id": t, "token": state.team_tokens[t]} for t in sorted(state.team_tokens)],
@@ -52,7 +68,8 @@ def build(state) -> str:
              "packages": _packages(d.packages),
              "criticality_log": [list(e) for e in d.crit_log],
              "windows_log": [[day, list(w)] for day, w in d.windows_log],
-             "scan_log": [[day, _packages(p)] for day, p in d.scan_log]}
+             "scan_log": _scan_log(d, number), "imported": d.imported,
+             "base_opened": sorted(d.base_opened.items())}
             for d in (state.deployments[i] for i in state.deployment_ids)],
         "releases": [{"ecosystem": pk[0], "package": pk[1], "version": rel.text, "day": rel.day,
                       "yanked_day": rel.yanked_day, "requires": rel.requires_json()}
@@ -61,15 +78,18 @@ def build(state) -> str:
         "yanks": [[pk[0], pk[1], rel.text] for pk, rel in state.yanks],
         "freezes": [list(f) for f in state.freeze_log],
         "advisories": [a.to_json() for a in state.advisories.values()],
-        "exposures": [[dep_id, ex.advisory.advisory_id, ex.opened_day, ex.closed_day, ex.fix_by,
-                       ex.states]
-                      for dep_id in state.index.records for ex in state.index.records[dep_id]],
+        "exposures": [[dep_id, adv_id, ex.opened_day]
+                      for dep_id in sorted(state.index.by_deployment)
+                      for adv_id, ex in sorted(state.index.by_deployment[dep_id].items())],
         "plans": [{"day": p["day"], "slots": p["slots"],
                    "upgrades": [[u["deployment_id"], u["ecosystem"], u["package"], u["version"]]
                                 for u in p["upgrades"]]}
                   for _, p in sorted(state.plans.items())],
         "day": state.day,
         "floor": state.floor,
+        "package_table": [list(pk) for pk in table],
+        "summaries": [[day, [[k, v[0], v[1], v[2]] for k, v in sorted(buckets.items())]]
+                      for day, buckets in state.index.snapshots],
         "idem": [[scope, key, e[0], e[1], e[2]] for (scope, key), e in state.idem.items()],
     }
     text = _canonical(doc)
@@ -119,27 +139,66 @@ def _from_stage1(doc: dict) -> dict:
     return out
 
 
+def _delta(before: dict, after: dict):
+    """The scan-log entry parts that turn the package map `before` into `after`."""
+    sets = [[eco, name, text] for (eco, name), text in sorted(after.items())
+            if before.get((eco, name)) != text]
+    dels = [[eco, name] for (eco, name) in sorted(before) if (eco, name) not in after]
+    return sets, dels
+
+
 def _from_stage2(doc: dict) -> dict:
-    """A verified stage-2 document in the current shape: releases require nothing, every
-    package is top-level, and the past before the document's day is not kept."""
+    """A verified stage-2 document in the version-3 shape: releases require nothing and the
+    past before the document's day is not kept."""
     out = dict(doc)
-    out["version"] = VERSION
+    out["version"] = 3
     out["floor"] = doc["day"]
     out["releases"] = [dict(r, requires=[]) for r in doc["releases"]]
+    opened = {}
+    for e in doc["exposures"]:
+        opened.setdefault(e["deployment_id"], []).append([e["advisory_id"], e["opened_day"]])
     out["deployments"] = [
         dict(d, criticality_log=[[0, d["criticality"]]], windows_log=[[0, d["windows"]]],
-             scan_log=[] if d["last_scan_day"] is None else [[d["last_scan_day"], d["packages"]]])
+             scan_log=[] if d["last_scan_day"] is None else [[d["last_scan_day"], d["packages"]]],
+             imported=True, base_opened=sorted(opened.get(d["deployment_id"], [])))
         for d in doc["deployments"]]
-    running = {d["deployment_id"]: {(e[0], e[1]): e[2] for e in d["packages"]}
-               for d in doc["deployments"]}
-    package_of = {a["advisory_id"]: (a["ecosystem"], a["package"]) for a in doc["advisories"]}
-    exposures = []
+    out["exposures"] = [[e["deployment_id"], e["advisory_id"], e["opened_day"], None, e["fix_by"],
+                         []] for e in doc["exposures"]]
+    return out
+
+
+def _from_v3(doc: dict) -> dict:
+    """A verified version-3 document (whole scan lists, every exposure ever) in the current
+    shape: scans as changes, only the open exposures, no snapshots of the past fleets (the
+    past is then worked out when read)."""
+    out = dict(doc)
+    out["version"] = VERSION
+    out["summaries"] = []
+    table = sorted({(r["ecosystem"], r["package"]) for r in doc["releases"]})
+    number = {pk: i for i, pk in enumerate(table)}
+    out["package_table"] = [list(pk) for pk in table]
+    deployments = []
+    open_ids = {}
     for e in doc["exposures"]:
-        pk = package_of[e["advisory_id"]]
-        text = running[e["deployment_id"]][pk]
-        exposures.append([e["deployment_id"], e["advisory_id"], e["opened_day"], None, e["fix_by"],
-                          [[e["opened_day"], text, [pk[1]]]]])
-    out["exposures"] = exposures
+        _need(isinstance(e, list) and len(e) == 6)
+        if e[3] is None:
+            open_ids.setdefault(e[0], {})[e[1]] = e[2]
+    for d in doc["deployments"]:
+        _need(isinstance(d["scan_log"], list))
+        before = {}
+        log = []
+        for entry in d["scan_log"]:
+            _need(isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], list))
+            after = {(p[0], p[1]): p[2] for p in entry[1]}
+            sets, dels = _delta(before, after)
+            _need(all((p[0], p[1]) in number for p in sets + dels))
+            log.append([entry[0], [x for p in sets for x in (number[(p[0], p[1])], p[2])],
+                        [number[(p[0], p[1])] for p in dels]])
+            before = after
+        deployments.append(dict(d, scan_log=log, imported=doc["floor"] > 0,
+                                base_opened=[list(x) for x in sorted(open_ids.get(d["deployment_id"], {}).items())]))
+    out["deployments"] = deployments
+    out["exposures"] = [[e[0], e[1], e[2]] for e in doc["exposures"] if e[3] is None]
     return out
 
 
@@ -147,8 +206,8 @@ def restore(state, doc) -> None:
     """Make `state` hold the document. Raises ValueError for anything it did not produce."""
     _need(isinstance(doc, dict) and doc.get("format") == FORMAT)
     version = doc.get("version")
-    _need(is_int(version) and version in (1, 2, 3))
-    _need(set(doc) == {1: KEYS_V1, 2: KEYS_V2, 3: KEYS}[version])
+    _need(is_int(version) and version in (1, 2, 3, 4))
+    _need(set(doc) == {1: KEYS_V1, 2: KEYS_V2, 3: KEYS_V3, 4: KEYS}[version])
     _need(isinstance(doc["digest"], str) and doc["digest"] == _digest(doc))
     for key in ("teams", "held_tokens", "deployments", "releases", "advisories", "exposures",
                 "plans", "idem"):
@@ -156,8 +215,10 @@ def restore(state, doc) -> None:
     if version == 1:
         doc = _from_stage1(doc)
     if doc["version"] == 2:
-        _need(isinstance(doc["exposures"], list))
         doc = _from_stage2(doc)
+    if doc["version"] == 3:
+        doc = _from_v3(doc)
+    _need(doc["version"] == VERSION)
     _restore(state, doc)
 
 
@@ -186,7 +247,8 @@ def _restore(state, doc) -> None:
     deployments = []
     for item in doc["deployments"]:
         _obj(item, ("deployment_id", "team_id", "criticality", "windows", "last_scan_day",
-                    "packages", "criticality_log", "windows_log", "scan_log"))
+                    "packages", "criticality_log", "windows_log", "scan_log", "imported",
+                    "base_opened"))
         _need(is_identifier(item["deployment_id"]) and item["team_id"] in team_ids)
         _need(is_int(item["criticality"]) and 1 <= item["criticality"] <= 5)
         windows = item["windows"]
@@ -220,7 +282,7 @@ def _restore(state, doc) -> None:
             low = None if req["range"]["introduced"] is None else _version(pk[0], req["range"]["introduced"])
             high = None if req["range"]["fixed"] is None else _version(pk[0], req["range"]["fixed"])
             _need(low is None or high is None or low < high)
-        state.apply({"op": "release", "ecosystem": pk[0], "package": pk[1],
+        state.apply_quietly({"op": "release", "ecosystem": pk[0], "package": pk[1],
                      "version": item["version"], "day": _day(item["day"]),
                      "requires": item["requires"]})
     yanked = {}
@@ -235,7 +297,7 @@ def _restore(state, doc) -> None:
         pk = (entry[0], entry[1])
         key = _version(pk[0], entry[2])
         _need((pk, key) in yanked and state.releases[pk][key].yanked_day is None)
-        state.apply({"op": "yank", "ecosystem": pk[0], "package": pk[1], "version": entry[2],
+        state.apply_quietly({"op": "yank", "ecosystem": pk[0], "package": pk[1], "version": entry[2],
                      "day": yanked[(pk, key)]})
     for item in doc["advisories"]:
         _obj(item, ("advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood",
@@ -251,38 +313,31 @@ def _restore(state, doc) -> None:
             _need(low is None or high is None or low < high)
         _need(is_int(item["severity"]) and 0 <= item["severity"] <= 100)
         _need(is_int(item["likelihood"]) and 0 <= item["likelihood"] <= 1000)
-        state.apply({"op": "advisory", "advisory_id": item["advisory_id"], "ecosystem": eco,
+        state.apply_quietly({"op": "advisory", "advisory_id": item["advisory_id"], "ecosystem": eco,
                      "package": item["package"], "ranges": item["ranges"],
                      "severity": item["severity"], "likelihood": item["likelihood"],
                      "day": _day(item["published_day"])})
         exploited = _day(item["exploited_day"], nullable=True)
         if exploited is not None:
             state.index.set_exploited(state.advisories[item["advisory_id"]], exploited)
+    table = []
+    _need(isinstance(doc["package_table"], list))
+    for entry in doc["package_table"]:
+        _need(isinstance(entry, list) and len(entry) == 2 and entry[0] in ECOSYSTEMS
+              and is_package_name(entry[1]))
+        table.append((entry[0], entry[1]))
+    _need(len(set(table)) == len(table))
     for item, spec in zip(doc["deployments"], deployments):
-        dep = state.deployments[spec["deployment_id"]]
-        dep.packages = _packages_in(state, item["packages"])
-        dep.last_scan_day = _day(item["last_scan_day"], nullable=True)
-        for pk, (key, _) in dep.packages.items():
-            state.running.setdefault(pk, {}).setdefault(key, set()).add(dep.deployment_id)
-        dep.via = requirements.via_map(state, dep.packages)
-        dep.crit_log = _log(item["criticality_log"], lambda v: v if is_int(v) and 1 <= v <= 5 else _need(False))
-        dep.windows_log = _log(item["windows_log"], _windows_entry)
-        dep.scan_log = [(d, _packages_in(state, p)) for d, p in
-                        _log(item["scan_log"], lambda v: v if isinstance(v, list) else _need(False))]
-        _need(dep.crit_log and dep.windows_log and dep.crit_log[-1][1] == spec["criticality"]
-              and dep.windows_log[-1][1] == spec["windows"])
-        last = dep.scan_log[-1] if dep.scan_log else None
-        _need((last is None and dep.last_scan_day is None)
-              or (last is not None and last[0] == dep.last_scan_day
-                  and last[1] == dep.packages))
+        _restore_deployment(state, state.deployments[spec["deployment_id"]], item, spec, table)
     _need(isinstance(doc["freezes"], list))
     for entry in doc["freezes"]:
         _need(isinstance(entry, list) and len(entry) == 4 and entry[0] in state.deployments)
         first, last, given = _day(entry[1]), _day(entry[2]), _day(entry[3])
         _need(first >= given and last >= first)
-        state.apply({"op": "freeze", "deployment_id": entry[0], "from": first, "until": last,
+        state.apply_quietly({"op": "freeze", "deployment_id": entry[0], "from": first, "until": last,
                      "day": given})
     _restore_exposures(state, doc["exposures"])
+    _restore_summaries(state, doc["summaries"], floor, day)
     for item in doc["plans"]:
         _obj(item, ("day", "slots", "upgrades"))
         _need(is_int(item["slots"]) and 0 <= item["slots"] <= 1000 and isinstance(item["upgrades"], list))
@@ -290,7 +345,7 @@ def _restore(state, doc) -> None:
             _need(isinstance(up, list) and len(up) == 4 and up[0] in state.deployments
                   and up[1] in ECOSYSTEMS and is_package_name(up[2]) and _version(up[1], up[3]))
         _need(_day(item["day"]) not in state.plans)
-        state.apply({"op": "plan", "day": item["day"], "slots": item["slots"],
+        state.apply_quietly({"op": "plan", "day": item["day"], "slots": item["slots"],
                      "upgrades": item["upgrades"]})
     for entry in doc["idem"]:
         _need(isinstance(entry, list) and len(entry) == 5 and isinstance(entry[0], str)
@@ -312,12 +367,69 @@ def _packages_in(state, entries) -> dict:
     packages = {}
     for entry in entries:
         _need(isinstance(entry, list) and len(entry) == 3 and entry[0] in ECOSYSTEMS
-              and is_package_name(entry[1]))
+              and is_package_name(entry[1]) and isinstance(entry[2], str))
         pk = (entry[0], entry[1])
         key = _version(pk[0], entry[2])
         _need(pk not in packages and state.release_of(pk, key) is not None)
-        packages[pk] = (key, entry[2])
+        packages[pk] = state.entry(pk, entry[2])
     return packages
+
+
+def _restore_deployment(state, dep, item, spec, table) -> None:
+    dep.packages = _packages_in(state, item["packages"])
+    dep.last_scan_day = _day(item["last_scan_day"], nullable=True)
+    for pk, (key, _) in dep.packages.items():
+        state.running.setdefault(pk, {}).setdefault(key, set()).add(dep.deployment_id)
+    dep.via = requirements.via_map(state, dep.packages)
+    dep.crit_log = _log(item["criticality_log"],
+                        lambda v: v if is_int(v) and 1 <= v <= 5 else _need(False))
+    dep.windows_log = _log(item["windows_log"], _windows_entry)
+    _need(dep.crit_log and dep.windows_log and dep.crit_log[-1][1] == spec["criticality"]
+          and dep.windows_log[-1][1] == spec["windows"])
+    _need(isinstance(item["imported"], bool) and isinstance(item["base_opened"], list))
+    dep.imported = item["imported"]
+    for pair in item["base_opened"]:
+        _need(isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
+              and pair[0] in state.advisories)
+        dep.base_opened[pair[0]] = _day(pair[1])
+    # The scans, as what each changed; replaying them gives what the deployment ran after each.
+    _need(isinstance(item["scan_log"], list))
+    running = {}
+    last_day = -1
+    for entry in item["scan_log"]:
+        _need(isinstance(entry, list) and len(entry) == 3 and isinstance(entry[1], list)
+              and isinstance(entry[2], list) and len(entry[1]) % 2 == 0)
+        day = _day(entry[0])
+        _need(day >= last_day)
+        last_day = day
+        sets = []
+        flat = entry[1]
+        for i in range(0, len(flat), 2):
+            _need(is_int(flat[i]) and 0 <= flat[i] < len(table) and isinstance(flat[i + 1], str))
+            pk = table[flat[i]]
+            text = flat[i + 1]
+            _need(state.release_of(pk, _version(pk[0], text)) is not None)
+            sets.append(pk)
+            sets.append(state.entry(pk, text))
+        dels = []
+        for n in entry[2]:
+            _need(is_int(n) and 0 <= n < len(table) and table[n] in running)
+            dels.append(table[n])
+        for pk in dels:
+            del running[pk]
+        for i in range(0, len(sets), 2):
+            running[sets[i]] = sets[i + 1]
+        index = len(dep.scan_log)
+        dep.log_scan(day, tuple(sets), tuple(dels),
+                     dict(running) if index % CHECKPOINT == 0 else None)
+    last = dep.scan_log[-1][0] if dep.scan_log else None
+    _need(running == dep.packages and last == dep.last_scan_day)
+
+
+def _triple(entry):
+    _need(isinstance(entry, list) and len(entry) == 3 and entry[0] in ECOSYSTEMS
+          and is_package_name(entry[1]) and isinstance(entry[2], str))
+    return entry
 
 
 def _restore_exposures(state, items):
@@ -327,34 +439,33 @@ def _restore_exposures(state, items):
             for adv in state.advisories_by_package.get(pk, ()):
                 if adv.contains(key):
                     expected.add((dep.deployment_id, adv.advisory_id))
-    open_ids = set()
+    seen = set()
     for item in items:
-        _need(isinstance(item, list) and len(item) == 6)
-        dep_id, adv_id, opened, closed, fix_by, raw_states = item
+        _need(isinstance(item, list) and len(item) == 3)
+        dep_id, adv_id, opened = item
         _need(isinstance(dep_id, str) and isinstance(adv_id, str)
               and dep_id in state.deployments and adv_id in state.advisories)
+        pair = (dep_id, adv_id)
+        _need(pair in expected and pair not in seen)
+        seen.add(pair)
         dep = state.deployments[dep_id]
         adv = state.advisories[adv_id]
-        opened = _day(opened)
-        closed = _day(closed, nullable=True)
-        _need(fix_by == opened + fix_by_offset(adv.severity))
-        _need(closed is None or closed >= opened)
-        states = []
-        _need(isinstance(raw_states, list) and raw_states)
-        for entry in raw_states:
-            _need(isinstance(entry, list) and len(entry) == 3 and isinstance(entry[1], str)
-                  and isinstance(entry[2], list) and all(isinstance(n, str) for n in entry[2]))
-            states.append((_day(entry[0]), entry[1], list(entry[2])))
-        _need(states[0][0] == opened)
-        _need(all(a[0] <= b[0] for a, b in zip(states, states[1:])))
-        if closed is None:
-            pair = (dep.deployment_id, adv.advisory_id)
-            _need(pair in expected and pair not in open_ids)
-            open_ids.add(pair)
-            _need(states[-1][1] == dep.packages[adv.pk][1]
-                  and states[-1][2] == dep.via.get(adv.pk))
-            ex = state.index.open(dep, adv, states[-1][1], opened, states[-1][2])
-        else:
-            ex = state.index.restore_closed(dep, adv, states[-1][1], opened, closed, states[-1][2])
-        ex.states = states
-    _need(open_ids == expected)
+        state.index.open(dep, adv, dep.packages[adv.pk][1], _day(opened), dep.via.get(adv.pk))
+    _need(seen == expected)
+
+
+def _restore_summaries(state, items, floor, day):
+    """The fleet as it ended each stretch of days, for reading the past."""
+    _need(isinstance(items, list))
+    last = -1
+    for item in items:
+        _need(isinstance(item, list) and len(item) == 2 and isinstance(item[1], list))
+        first = _day(item[0])
+        _need(first > last and floor <= first < day)
+        last = first
+        buckets = {}
+        for entry in item[1]:
+            _need(isinstance(entry, list) and len(entry) == 4 and all(is_int(x) for x in entry))
+            buckets[entry[0]] = (entry[1], entry[2], entry[3])
+        state.index.snapshots.append((first, buckets))
+        state.index.snapshot_days.append(first)

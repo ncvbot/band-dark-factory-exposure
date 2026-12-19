@@ -23,27 +23,29 @@ class Journal:
 
     # -- reading -----------------------------------------------------------------
     def load(self):
-        """Every complete record in order; cuts off a torn tail, then opens for appends."""
-        records = []
+        """Yield every complete record in order (one at a time, not all in memory); when the
+        records are used up, cut off a torn tail and open the journal for appends."""
         good = 0
+        count = 0
         if os.path.exists(self.path):
             with open(self.path, "rb") as handle:
                 for line in handle:
                     if not line.endswith(b"\n"):
                         break
                     try:
-                        records.append(json.loads(line))
+                        record = json.loads(line)
                     except ValueError:
                         break
                     good += len(line)
+                    count += 1
+                    yield record
             if good != os.path.getsize(self.path):
                 with open(self.path, "r+b") as handle:
                     handle.truncate(good)
                     handle.flush()
                     os.fsync(handle.fileno())
-        self.records = len(records)
+        self.records = count
         self._open()
-        return records
 
     def _open(self):
         if self.fd is not None:

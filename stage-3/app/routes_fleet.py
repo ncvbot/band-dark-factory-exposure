@@ -1,8 +1,10 @@
 """Deployments, scans, changes, exposures, summary and tokens (spec sections 5, 8, 9, 11)."""
 import re
 
+from . import history
+
 from .errors import ApiError, not_found, validation_failed
-from .mutation import require_key, run
+from .mutation import require_key, run, scan_reference
 from .router import query_params, reply, route
 from .validation import (check_fields, criticality_value, day_value, ecosystem_value,
                          int_in, is_identifier, object_value, optional_ecosystem, package_name,
@@ -62,12 +64,16 @@ def post_scan(req, app):
             if state.release_of(pk, key) is None:
                 raise ApiError(409, "unknown_release",
                                f"{pk[0]} {pk[1]} {text} is not released")
+        old = dep.packages
         record = dep.to_json()
         record["packages"] = dep.package_records(running)
         record["last_scan_day"] = body["day"]
         event = {"op": "scan", "deployment_id": dep.deployment_id, "day": body["day"],
-                 "packages": [[eco, name, running[(eco, name)][1]] for eco, name in sorted(running)]}
-        return event, 200, {"deployment": record}
+                 "set": [[eco, name, running[(eco, name)][1]] for eco, name in sorted(running)
+                         if (eco, name) not in old or old[(eco, name)][1] != running[(eco, name)][1]],
+                 "del": [[eco, name] for eco, name in sorted(old) if (eco, name) not in running]}
+        kept = scan_reference(dep, len(dep.scan_log))
+        return event, 200, {"deployment": record}, kept
     return run(req, app, idem, body, decide)
 
 
@@ -124,9 +130,8 @@ def get_exposures(req, app):
                                 after, limit, ecosystem)
         shown = [ex.to_json(state.day) for ex in rows[:limit]]
     else:
-        rows = state.index.page_as_of(as_of, state.deployment_ids, team_id, state.deployments,
-                                      deployment_id, after, limit, ecosystem)
-        shown = [ex.to_json_as_of(as_of) for ex in rows[:limit]]
+        rows = history.page_as_of(state, as_of, team_id, deployment_id, after, limit, ecosystem)
+        shown = rows[:limit]
     return reply(200, {"exposures": shown, "has_more": len(rows) > limit})
 
 
@@ -136,7 +141,8 @@ def get_summary(req, app):
     as_of = as_of_value(state, query_params(req.query, ("as_of",)).get("as_of"))
     if as_of is None or as_of == state.day:
         return reply(200, state.index.summary(state.day))
-    return reply(200, state.index.summary_as_of(as_of, state.deployments))
+    found = state.index.summary_as_of(as_of)
+    return reply(200, found if found is not None else history.summary_derived(state, as_of))
 
 
 @route("POST", r"/tokens", ("ops",))

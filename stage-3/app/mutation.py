@@ -22,9 +22,24 @@ def pack_body(text: str) -> str:
     return "z:" + base64.b64encode(zlib.compress(text.encode("utf-8"), 1)).decode("ascii")
 
 
-def unpack_body(stored: str) -> str:
+def scan_reference(dep, index: int) -> str:
+    """What the store keeps of a scan's answer: not the list, which the scan log has, but where
+    to find it ("r:" and JSON: deployment, scan number, criticality, windows)."""
+    return "r:" + json.dumps([dep.deployment_id, index, dep.criticality, dep.windows],
+                             separators=(",", ":"))
+
+
+def unpack_body(stored: str, state=None) -> str:
     if stored.startswith("z:"):
         return zlib.decompress(base64.b64decode(stored[2:])).decode("utf-8")
+    if stored.startswith("r:"):
+        dep_id, index, criticality, windows = json.loads(stored[2:])
+        dep = state.deployments[dep_id]
+        record = {"deployment_id": dep_id, "team_id": dep.team_id, "criticality": criticality,
+                  "windows": windows,
+                  "packages": dep.package_records(dep.packages_at_index(index)),
+                  "last_scan_day": dep.scan_days[index]}
+        return json.dumps({"deployment": record}, separators=(",", ":"))
     return stored
 
 
@@ -48,15 +63,17 @@ def run(req, app, key, body, decide) -> Response:
         if prior[0] != fp:
             raise ApiError(409, "idempotency_key_reuse",
                            "the key was used for a different request")
-        return Response(prior[1], unpack_body(prior[2]))
+        return Response(prior[1], unpack_body(prior[2], state))
     try:
         if body["day"] < state.day:
             raise ApiError(409, "stale_time", "day is lower than the highest accepted day")
-        event, status, payload = decide(state, body)
+        made = decide(state, body)
+        event, status, payload = made[:3]
+        kept = made[3] if len(made) > 3 else None
     except ApiError as err:
-        event, status, payload = None, err.status, err.body()
+        event, status, payload, kept = None, err.status, err.body(), None
     text = json.dumps(payload, separators=(",", ":"))
-    app.commit(event, [scope, key, fp, status, pack_body(text)])
+    app.commit(event, [scope, key, fp, status, kept if kept is not None else pack_body(text)])
     return Response(status, text)
 
 

@@ -72,16 +72,34 @@ class State:
         self.floor = 0              # oldest day as_of can name (the day an imported document ended)
         self.idem = {}              # (scope, key) -> [fingerprint, status, body text]
         self.option_cache = {}      # package -> planner.PackageData (dropped when it goes stale)
+        self.entries = {}           # (package, version text) -> shared (version key, text)
 
     # -- reads ------------------------------------------------------------------------
     def authenticate(self, token):
         return self.callers.get(token)
+
+    def entry(self, pk, text):
+        """The shared (version key, text) pair of a package version as scanned."""
+        found = self.entries.get((pk, text))
+        if found is None:
+            found = self.entries[(pk, text)] = (_key(pk[0], text), text)
+        return found
 
     def release_of(self, pk, key):
         return self.releases.get(pk, {}).get(key)
 
     # -- event dispatch ---------------------------------------------------------------
     def apply(self, ev: dict):
+        """Apply a change; when it moves the highest accepted day, the fleet as it stands is kept
+        for the days it ends (reading the past)."""
+        day = ev.get("day")
+        if day is not None and day > self.day:
+            self.index.end_of_days(self.day)
+            self.day = day
+        getattr(self, "_ev_" + ev["op"])(ev)
+
+    def apply_quietly(self, ev: dict):
+        """Apply a change when rebuilding state from a document (no history is kept)."""
         getattr(self, "_ev_" + ev["op"])(ev)
         day = ev.get("day")
         if day is not None and day > self.day:
@@ -131,9 +149,25 @@ class State:
         self.option_cache.pop(adv.pk, None)
 
     def _ev_scan(self, ev):
+        """A scan, as what it changed: `set` entries [ecosystem, package, version text] that
+        are new or differ, and `del` packages [ecosystem, package] no longer run."""
         dep = self.deployments[ev["deployment_id"]]
-        new = {(eco, name): (_key(eco, text), text) for eco, name, text in ev["packages"]}
-        self.set_running(dep, new, ev["day"])
+        old = dep.packages
+        sets = []
+        for eco, name, text in ev["set"]:
+            sets.append((eco, name))
+            sets.append(self.entry((eco, name), text))
+        dels = tuple((eco, name) for eco, name in ev["del"])
+        if sets or dels:
+            new = dict(old)
+            for pk in dels:
+                new.pop(pk, None)
+            for i in range(0, len(sets), 2):
+                new[sets[i]] = sets[i + 1]
+            self.set_running(dep, new, ev["day"])
+        else:
+            new = old
+        dep.log_scan(ev["day"], tuple(sets), dels, new)
         dep.last_scan_day = ev["day"]
 
     def _ev_change(self, ev):
@@ -167,8 +201,6 @@ class State:
     def set_running(self, dep: Deployment, new: dict, day: int):
         """Replace what `dep` runs and open or close its exposures accordingly."""
         old = dep.packages
-        if new == old:
-            new = old                   # the same list again: share it in the scan log
         changed = set()
         retexted = set()
         for pk in old.keys() | new.keys():
@@ -187,19 +219,18 @@ class State:
             if pk in new:
                 self.running.setdefault(pk, {}).setdefault(new[pk][0], set()).add(dep_id)
         dep.packages = new
-        dep.scan_log.append((day, new))
         dep.via = requirements.via_map(self, new)
         for adv_id, ex in list(self.index.of_deployment(dep_id).items()):
             pk = ex.advisory.pk
             if pk in changed:
                 if pk in new and ex.advisory.contains(new[pk][0]):
-                    ex.note(day, new[pk][1], dep.via[pk])
+                    ex.version, ex.via = new[pk][1], dep.via[pk]
                 else:
-                    self.index.close(ex, day)
+                    self.index.close(ex)
             elif pk in retexted:
-                ex.note(day, new[pk][1], dep.via[pk])
+                ex.version, ex.via = new[pk][1], dep.via[pk]
             elif pk in dep.via and ex.via != dep.via[pk]:
-                ex.note(day, ex.version, dep.via[pk])
+                ex.via = dep.via[pk]
         for pk in changed:
             if pk not in new:
                 continue
