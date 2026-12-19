@@ -1,4 +1,4 @@
-"""Differential fuzz (stage 2): the service against reference/model2.py.
+"""Differential fuzz (stage 3): the service against reference/model3.py (requires/via, exact rules 3/4, as_of reads).
 
 Random seeded operation sequences over all four ecosystems (equivalent spellings, invalid texts,
 yanks, freezes, slots, filters, replays, key reuse).  Statuses and bodies must be identical, except
@@ -12,7 +12,7 @@ from helpers_model import fresh_model
 import version_cases as vc
 import eco_versions as ev
 
-PKGS = ["pa", "pb"]
+PKGS = ["pa", "pb", "pc"]
 ECOS = ["plain", "wren", "heron", "crane"]
 POOL = {
     "plain": ["0.9.0", "1.0.0", "1.1.0", "1.2.0", "1.9.0", "1.10.0", "2.0.0"],
@@ -22,7 +22,7 @@ POOL = {
 }
 ADVS = ["A1", "A2", "A10", "B1", "_a", "A:1", "A3", "A4", "A5", "A6"]
 DEPS = ["d1", "d2", "d3", "d4", "d5", "d6"]
-NSEEDS = 30
+NSEEDS = 40
 NOPS = 300
 
 
@@ -30,6 +30,10 @@ def dworld():
     deps = [{"deployment_id": d, "team_id": "t1" if i % 2 == 0 else "t2", "criticality": 1 + i % 5,
              "windows": [0, 1, 2, 3, 4, 5, 6] if i % 3 else [0, 3]} for i, d in enumerate(DEPS)]
     return world(deployments=deps)
+
+
+def R_sample(rnd, seq, n):
+    return rnd.sample(seq, min(n, len(seq)))
 
 
 class Run:
@@ -75,6 +79,21 @@ class Run:
             out.append({"introduced": a, "fixed": b})
         return out
 
+    def requires(self, eco, own):
+        out = []
+        for p in R_sample(self.rnd, [x for x in PKGS if x != own], self.rnd.randint(0, 2)):
+            k = self.rnd.random()
+            if k < 0.4:
+                lo, hi = None, self.rnd.choice(POOL[eco][2:])
+            elif k < 0.6:
+                lo, hi = self.rnd.choice(POOL[eco][:4]), None
+            elif k < 0.7:
+                lo, hi = None, None
+            else:
+                lo, hi = self.rnd.choice(POOL[eco] + [None]), self.rnd.choice(POOL[eco] + [None])
+            out.append({"package": p, "range": {"introduced": lo, "fixed": hi}})
+        return out
+
     def mutate(self, body):
         b = copy.deepcopy(body)
         k = self.rnd.choice(list(b))
@@ -103,7 +122,10 @@ class Run:
         r = R.random()
         eco = R.choice(ECOS)
         if r < 0.20:
-            return "feed", "POST", "/releases", self.eco_field({"package": R.choice(PKGS), "version": self.vtext(eco), "day": self.pick_day()}, eco)
+            body = self.eco_field({"package": R.choice(PKGS), "version": self.vtext(eco), "day": self.pick_day()}, eco)
+            if R.random() < 0.55:
+                body["requires"] = self.requires(eco, body["package"])
+            return "feed", "POST", "/releases", body
         if r < 0.28:
             b = {"advisory_id": R.choice(ADVS), "package": R.choice(PKGS), "ranges": self.ranges(eco), "severity": R.choice([0, 10, 39, 40, 69, 70, 89, 90, 100, R.randint(0, 100)]),
                  "likelihood": R.randint(0, 1000), "day": self.pick_day()}
@@ -151,11 +173,19 @@ class Run:
                 q["ecosystem"] = R.choice(["npm", "Plain", "x"])
             if R.random() < 0.05:
                 q["limit"] = R.choice(["0", "501", "x", ""])
+            if R.random() < 0.35:
+                q["as_of"] = str(R.choice([R.randint(0, self.day + 2), 0, self.day, max(0, self.day - 1)]))
             return R.choice(["ops", "ops", "t1", "t2"]), "GET", "/exposures", q
         if r < 0.87:
-            return "ops", "GET", "/summary", None
+            q = None
+            if R.random() < 0.5:
+                q = {"as_of": str(R.choice([R.randint(0, self.day + 2), 0, self.day, max(0, self.day - 1)]))}
+                if R.random() < 0.05:
+                    q = {"as_of": R.choice(["-1", "x", "", "1.5"])}
+            return "ops", "GET", "/summary", q
         if r < 0.94:
-            return R.choice(["ops", "t1", "t2", "scanner"]), "GET", "/deployments/" + R.choice(DEPS + ["nope"]), None
+            q = {"as_of": str(R.randint(0, self.day + 1))} if R.random() < 0.4 else None
+            return R.choice(["ops", "t1", "t2", "scanner"]), "GET", "/deployments/" + R.choice(DEPS + ["nope"]), q
         return R.choice(["ops", "feed", "t1"]), "GET", "/advisories/" + R.choice(ADVS + ["NOPE"]), None
 
     def step(self, i):
@@ -175,7 +205,7 @@ class Run:
                 key = ""
         if method == "GET":
             r = call("GET", path, self.tok[who], query=body)
-            st, mb = self.m.handle("GET", path, self.tok[who], None, None, body)
+            st, mb = self.m.handle("GET", path, self.tok[who], None, None, {k: str(v) for k, v in (body or {}).items()})
         else:
             token = self.tok[who]
             if self.rnd.random() < 0.02:
@@ -231,4 +261,7 @@ def test_differential(seed):
     for i in range(NOPS):
         run.step(i)
     assert summary() == run.m.handle("GET", "/summary", OPS)[1]
+    for d in range(0, run.m.highest + 1, max(1, run.m.highest // 12)):
+        assert get("/summary", OPS, query={"as_of": d}).json == run.m.handle("GET", "/summary", OPS, None, None, {"as_of": str(d)})[1], d
+        assert exposures(OPS, as_of=d, limit=500)["exposures"] == run.m.handle("GET", "/exposures", OPS, None, None, {"as_of": str(d), "limit": "500"})[1]["exposures"], d
     assert exp_list(limit=500) == run.m.handle("GET", "/exposures", OPS, None, None, {"limit": "500"})[1]["exposures"]
