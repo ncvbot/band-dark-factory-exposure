@@ -111,10 +111,11 @@ def test_idempotency_keys_survive_token_rotation():
     assert_err(post("/releases", "feed-2", {"package": "libz", "version": "1.1.0", "day": 1}, key=k), 409, "idempotency_key_reuse")
     # refusal also replays after rotation
     k2 = "feed-key-B"
-    e1 = post("/releases", "feed-2", body, key=k2)
+    body1 = dict(body, day=1)
+    e1 = post("/releases", "feed-2", body1, key=k2)
     assert_err(e1, 409, "already_released")
     must(rotate_service("feed", "feed-3", 2), 200)
-    e2 = post("/releases", "feed-3", body, key=k2)
+    e2 = post("/releases", "feed-3", body1, key=k2)
     assert (e2.status, e2.json) == (e1.status, e1.json)
 
 
