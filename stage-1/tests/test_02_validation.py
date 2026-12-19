@@ -180,6 +180,8 @@ def test_token_body_validation():
     for b in [{"token": "x", "day": 0}, {"team_id": "t1", "day": 0}, {"team_id": "t1", "token": "x"},
               {"team_id": "t1", "token": "", "day": 0}, {"team_id": "t1", "token": 5, "day": 0},
               {"team_id": 5, "token": "x", "day": 0}, {"team_id": "t1", "token": None, "day": 0},
+              {"role": "ops", "token": "x", "day": 0}, {"role": "team", "token": "x", "day": 0}, {"role": "feed", "token": "", "day": 0},
+              {"role": "feed", "token": "x"}, {"role": 1, "token": "x", "day": 0},
               {"team_id": "t1", "token": "x", "day": -1}, {"team_id": "t1", "token": ["x"], "day": 0}, {}]:
         assert_err(post("/tokens", OPS, b), 422, "validation_failed")
     assert get("/summary", OPS).status == 200

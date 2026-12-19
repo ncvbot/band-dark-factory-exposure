@@ -207,8 +207,10 @@ def rotate_team(team, newtok, day, key=AUTO):
     return post("/tokens", OPS, {"team_id": team, "token": newtok, "day": day}, key=key)
 
 
-FEED_SHAPES = [{"feed": True}, {"role": "feed"}, {"feed": "feed"}, {"role": "feed", "feed": True}]
-SCAN_SHAPES = [{"scanner": True}, {"role": "scanner"}, {"scanner": "scanner"}, {"role": "scanner", "scanner": True}]
+# Body shape confirmed by the stage-1 simulator (challenges/exposure/test/world_1.py, World.rotate):
+# {"role": "feed" | "scanner", "token": ..., "day": ...}.  Other shapes are only fallbacks.
+FEED_SHAPES = [{"role": "feed"}, {"feed": True}]
+SCAN_SHAPES = [{"role": "scanner"}, {"scanner": True}]
 
 
 def rotate_service(kind, newtok, day, key=AUTO):

@@ -330,22 +330,23 @@ class Model:
             self._chk_windows(b["windows"])
 
     def _v_token(self, b):
+        # Body: {"token", "day"} plus exactly one of "team_id" (a team) or "role" ("feed" | "scanner").
+        # (Shape confirmed by the stage-1 simulator: {"role": "feed"|"scanner", ...} / {"team_id": ...}.)
         if not isinstance(b, dict):
             raise V()
         for k in b:
-            if k not in ("token", "day", "team_id", "feed", "scanner", "role"):
+            if k not in ("token", "day", "team_id", "role"):
                 raise V()
         if "token" not in b or "day" not in b:
             raise V()
         if not isinstance(b["token"], str) or b["token"] == "":
             raise V()
         chk_day(b["day"])
-        sel = [k for k in ("team_id", "feed", "scanner") if k in b]
-        if len(sel) != 1 or "role" in b:
+        if ("team_id" in b) == ("role" in b):
             raise V()
-        if sel[0] == "team_id":
+        if "team_id" in b:
             chk_id(b["team_id"])
-        elif b[sel[0]] is not True:
+        elif b["role"] not in ("feed", "scanner"):
             raise V()
 
     def _v_plan(self, b):
@@ -423,7 +424,7 @@ class Model:
                 raise E(404, "not_found")
             who = ("team", b["team_id"])
         else:
-            who = ("feed",) if "feed" in b else ("scanner",)
+            who = (b["role"],)
         if b["token"] in self.tokens_ever:
             raise E(409, "token_taken")
         for t in [t for t, c in self.caller_of.items() if c == who]:
@@ -433,6 +434,8 @@ class Model:
         out = {"day": b["day"]}
         if who[0] == "team":
             out = {"team_id": who[1], "day": b["day"]}
+        else:
+            out = {"role": who[0], "day": b["day"]}
         return 200, {"token": out}
 
     def _do_plan(self, b, pv):

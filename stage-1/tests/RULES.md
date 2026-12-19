@@ -139,7 +139,7 @@ Everybody else -> 403 (feed cannot GET advisories; team cannot GET /summary; ops
 - no 5xx anywhere on any input.
 
 ## Ambiguities (decisions made; flagged to coordinator)
-- A1 `POST /tokens` body for feed/scanner: spec text says "exactly one of `role`, `feed` or `scanner`, and `team_id`" but the example only shows `{team_id, token, day}`. The model uses `{token, day, team_id}` for a team and `{token, day, feed: true}` / `{token, day, scanner: true}` for the others. Tests try several shapes for feed/scanner (`feed:true`, `role:"feed"`, ...) and use whichever the service accepts with 200; the team shape is hard.
+- A1 `POST /tokens` body — RESOLVED from the stage-1 simulator (challenges/exposure/test/world_1.py `World.rotate`): a team is `{"team_id","token","day"}`; feed/scanner is `{"role": "feed" | "scanner","token","day"}`. Exactly one of `team_id` / `role`; `role` other than feed/scanner -> 422. Response for a team `{"token":{"team_id","day"}}`; for a role (suggested) `{"token":{"role","day"}}` (shape not stated; tests only check status).
 - A2 header-validation placement: treated as the body step (after path ids, before key lookup).
 - A3 plan maximality (rule 4): "further upgrade" = an upgrade on a (deployment,package) pair not already in the plan.
 - A4 key fingerprint: path + canonical JSON body (key order ignored).
