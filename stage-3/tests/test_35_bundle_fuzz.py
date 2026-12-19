@@ -1,5 +1,6 @@
 """Stage 3: random dependency worlds (libraries with clients whose requirements bracket the library versions),
 plans of random sizes validated by the reference model (rules 3 and 4, exact), carried out, repeated."""
+import os
 import random
 import pytest
 from conftest import *
@@ -12,7 +13,7 @@ def v(n):
     return "%d.0.0" % n
 
 
-@pytest.mark.parametrize("seed", range(30))
+@pytest.mark.parametrize("seed", range(int(os.environ.get("FUZZ_SEEDS", "30"))))
 def test_random_bundle_worlds(seed):
     r = random.Random(seed)
     deps = [{"deployment_id": "d%d" % i, "team_id": "t1" if i % 2 else "t2", "criticality": 1 + (i + seed) % 5,

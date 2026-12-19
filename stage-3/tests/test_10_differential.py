@@ -22,7 +22,7 @@ POOL = {
 }
 ADVS = ["A1", "A2", "A10", "B1", "_a", "A:1", "A3", "A4", "A5", "A6"]
 DEPS = ["d1", "d2", "d3", "d4", "d5", "d6"]
-NSEEDS = 40
+NSEEDS = int(__import__("os").environ.get("FUZZ_SEEDS_DIFF", "40"))
 NOPS = 300
 
 
