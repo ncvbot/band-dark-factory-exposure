@@ -36,7 +36,7 @@ key, or one this service did not produce is `422 validation_failed` and nothing 
 service's own export (format version 2, adds ecosystems, yanks and freezes) imports the same way.
 There is no other way in: the journal of a stage-1 data directory is not read.
 
-## Layout (`stage-1/app/`)
+## Layout (`stage-2/app/`)
 
 | File | Concern |
 |---|---|
