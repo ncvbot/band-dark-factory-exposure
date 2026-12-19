@@ -35,6 +35,7 @@ def s2_state(state):
     s = copy.deepcopy(state)
     for e in s["exposures"]["exposures"]:
         e["ecosystem"] = "plain"
+        e["via"] = [e["package"]]                 # stage 3: nothing requires anything, every package is top-level
     for d in s["deployments"].values():
         for p in d["deployment"]["packages"]:
             p["ecosystem"] = "plain"
