@@ -45,15 +45,23 @@ def dispatch(app, method, target, headers, body) -> Response:
     roles, handler = found
     req = Request(method, path, parse_qsl(query_text, keep_blank_values=True), headers, body,
                   groups=groups)
-    if roles is None:
+    seq = 0
+    try:
         with app.lock:
-            return handler(req, app)
-    with app.lock:
-        caller = authenticate(app, headers)
-        if caller.role not in roles:
-            raise ApiError(403, "forbidden", "this caller may not make this call")
-        req.caller = caller
-        return handler(req, app)
+            try:
+                if roles is None:
+                    return handler(req, app)
+                caller = authenticate(app, headers)
+                if caller.role not in roles:
+                    raise ApiError(403, "forbidden", "this caller may not make this call")
+                req.caller = caller
+                return handler(req, app)
+            finally:
+                seq = app.journal.written
+    finally:
+        # Every answer, read or write, waits until all it could depend on is on disk; callers
+        # that wait together share one flush.
+        app.journal.sync(seq)
 
 
 class Handler(BaseHTTPRequestHandler):

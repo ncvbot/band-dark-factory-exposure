@@ -5,6 +5,7 @@ A record torn by a kill is dropped when the journal is opened: its answer was ne
 """
 import json
 import os
+import threading
 
 
 class Journal:
@@ -16,6 +17,9 @@ class Journal:
         os.makedirs(data_dir, exist_ok=True)
         self.fd = None
         self.records = 0
+        self.written = 0            # records written (under the application lock)
+        self.durable = 0            # records known to be flushed to disk
+        self.sync_lock = threading.Lock()
 
     # -- reading -----------------------------------------------------------------
     def load(self):
@@ -62,23 +66,40 @@ class Journal:
         return json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n"
 
     def append(self, record: dict) -> None:
-        """Write one record and make it durable before returning."""
+        """Write one record (call with the application lock held). It is not durable until
+        `sync(written)` returns; the server answers only after that."""
         data = self._encode(record)
         view = memoryview(data)
         while view:
             written = os.write(self.fd, view)
             view = view[written:]
-        os.fdatasync(self.fd)
         self.records += 1
+        self.written += 1
+
+    def sync(self, upto: int) -> None:
+        """Return once record number `upto` is on disk. Callers that wait together share one
+        flush: the first flushes everything written so far, the others find it done."""
+        if self.durable >= upto:
+            return
+        with self.sync_lock:
+            if self.durable >= upto:
+                return
+            target = self.written
+            os.fdatasync(self.fd)
+            if target > self.durable:
+                self.durable = target
 
     def replace(self, record: dict) -> None:
         """Atomically make the journal hold only `record` (reset and import)."""
-        tmp = self.path + ".tmp"
-        with open(tmp, "wb") as handle:
-            handle.write(self._encode(record))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.path)
-        self._sync_dir()
-        self._open()
-        self.records = 1
+        with self.sync_lock:
+            tmp = self.path + ".tmp"
+            with open(tmp, "wb") as handle:
+                handle.write(self._encode(record))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+            self._sync_dir()
+            self._open()
+            self.records = 1
+            self.written += 1
+            self.durable = self.written

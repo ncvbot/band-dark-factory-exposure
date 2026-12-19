@@ -45,7 +45,7 @@ journaled before they answer.
 | `validation.py`, `versions.py` | field, name, id, version and range checks |
 | `state.py`, `models.py` | in-memory state, the events that change it, records |
 | `exposure_index.py` | open exposures indexed by deployment and advisory, with per-fix-by buckets so the summary needs no rescan |
-| `planner.py` | the daily plan (isolated: `plan_upgrades(state, day, slots)`) |
+| `planner.py` | the daily plan (isolated: `plan_upgrades(state, day, slots)`), built on per-package bit masks of which advisories each released version is inside |
 | `store.py` | the durable journal (append, fdatasync, atomic replace, torn-tail repair) |
 | `app.py` | the lock, state and journal together; replay at startup |
 | `snapshot.py` | export document, import validation (format tag, digest, references, consistency) |
@@ -53,8 +53,9 @@ journaled before they answer.
 ## Durability
 
 Every change is one JSON line in `DATA_DIR/journal.log`, containing the state event and the
-idempotency answer. The line is written and `fdatasync`ed before the answer is sent, then applied
-to memory. At start the journal is replayed; a final line cut short by a kill is dropped (its
+idempotency answer. The line is written under the lock and applied to memory; before any answer is sent
+(reads included) the server `fdatasync`s the journal. Requests that wait together share one
+flush, so 50 concurrent writes cost a few flushes, not 50. At start the journal is replayed; a final line cut short by a kill is dropped (its
 answer was never sent). Reset and import replace the journal atomically (write temp file, fsync,
 rename). One lock serialises all requests.
 
@@ -64,4 +65,7 @@ Candidates are (deployment, package) pairs on deployments whose windows include 
 some released newer version closes an open exposure. Each pair takes the version with the largest
 net gain (closed weight minus the weight it would newly open on that day; oldest on a tie), and
 pairs are taken by gain until `slots` are used, so a plan is short only when no pair can close
-anything.
+anything. Per package, one sweep over the range boundaries gives each released version a bit mask
+of the advisories it is inside and the sum of their base weights; a pair's best version is found
+by visiting versions in order of that sum, so a cold plan at the full data volume (one package
+with hundreds of releases and 600 advisories of 10 ranges) takes tens of milliseconds.

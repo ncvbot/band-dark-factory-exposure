@@ -1,7 +1,7 @@
 """The application core: one lock, the state, and its journal.
 
-Every request runs under `lock`. A change is journaled (and flushed to disk) first, then applied,
-then answered, so a process killed at any moment never loses an answer it has given.
+Every request runs under `lock`. A change is journaled first, then applied; the server flushes the
+journal to disk (callers waiting together share one flush) before it answers, so a process killed at any moment never loses an answer it has given.
 """
 import threading
 

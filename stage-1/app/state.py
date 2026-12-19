@@ -55,7 +55,7 @@ class State:
         self.plans = {}             # day -> plan dict
         self.day = 0
         self.idem = {}              # (scope, key) -> [fingerprint, status, body text]
-        self.option_cache = {}      # package -> {running version: upgrade options}
+        self.option_cache = {}      # package -> planner.PackageData (dropped when it goes stale)
 
     # -- reads ------------------------------------------------------------------------
     def authenticate(self, token):
@@ -94,7 +94,9 @@ class State:
                     self.index.open(self.deployments[dep_id], adv, version, ev["day"])
 
     def _ev_exploited(self, ev):
-        self.index.set_exploited(self.advisories[ev["advisory_id"]], ev["day"])
+        adv = self.advisories[ev["advisory_id"]]
+        self.index.set_exploited(adv, ev["day"])
+        self.option_cache.pop(adv.package, None)
 
     def _ev_scan(self, ev):
         dep = self.deployments[ev["deployment_id"]]
