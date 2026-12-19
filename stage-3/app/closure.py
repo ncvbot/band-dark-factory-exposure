@@ -32,7 +32,13 @@ API
               candidates cannot be upgraded.
   needs       callable ``needs(key, version) -> sequence of (required_key, inside)`` for the release of ``key`` that
               ``version`` is the same version as (``()`` when it requires nothing).  Must be deterministic and cheap
-              (the module memoises it).
+              (the module memoises it).  An entry may carry a third element, a hashable ``ident`` of the range (e.g.
+              ``(introduced_text, fixed_text)``): two requirements with equal ``ident`` and equal key are treated as the
+              same requirement when versions are grouped into interchangeable classes (without it the identity of
+              ``inside`` is used, which merges less but is always correct).
+
+  Build one ``Deployment`` per deployment per planning run and reuse it for every exposure of that deployment: the first
+  ``find_sets`` call precomputes the requirement universe (P*V ``needs`` calls) and the per-package version classes.
 
 ``Deployment.broken(upgrades) -> bool``                 is the combined set inconsistent?  (``upgrades``: dict Key -> Version)
 ``Deployment.find_sets(key, targets, *, fixed=None, accept=None, limit=1, max_size=None, budget=None)``
@@ -50,8 +56,11 @@ API
   limit    maximum number of sets to return (default 1: the cheapest).
   max_size maximum number of upgrades in a returned set (default 8: sets above that are never useful for a plan and
            are not searched).
-  budget   maximum number of search nodes (default 20000); when exhausted the sets found so far are returned
-           (``find_sets`` then never lies about *what* it returns, only about completeness).
+  budget   maximum number of search nodes (default 4000, about 20 ms in the worst case); when exhausted the sets
+           found so far are returned (``find_sets`` then never lies about *what* it returns, only about completeness).
+           Typical queries use < 50 nodes; only adversarial instances (hundreds of interchangeable-looking versions
+           per package with pairwise crossing ranges and no solution) reach the budget.  A caller that needs exactness
+           for a rule-4 check may pass a larger budget.
 
 Guarantees
 ----------
@@ -78,10 +87,10 @@ k = size of the largest set searched (``max_size``).
       practice < 6 classes);
   (2) iterative deepening on the set size with memoisation of visited sets and of broken-requirement lookups, and the
       ``accept`` / ``max_size`` / ``budget`` cut-offs.
-* Worst case O(budget * P * R) = 20000 * 300 elementary steps (bounded; typical queries touch < 100 nodes) -- well under
-  50 ms for P = 30, V = 100 in the stated worst case thanks to (1).
+* Worst case O(budget * P * R) = 4000 * 90 elementary steps (bounded; typical queries touch < 100 nodes) -- about 20 ms
+  for P = 30, V = 100 in the stated worst case, thanks to (1) and the budget.
 
-Status: API stub (S3-C step 1); the implementation follows.
+Status: implemented (S3-C step 2); see stage-3/tests/test_closure_*.py for the brute-force oracle tests.
 """
 from __future__ import annotations
 
@@ -93,6 +102,17 @@ Requirement = Tuple[Key, Callable[[Version], bool]]
 Upgrade = Tuple[Key, Version]
 
 
+_DEFAULT_MAX_SIZE = 8
+_DEFAULT_BUDGET = 4000
+
+
+def _split(req):
+    """requirement entry -> (required_key, inside, ident)"""
+    if len(req) == 3:
+        return req[0], req[1], (req[0], req[2])
+    return req[0], req[1], (req[0], id(req[1]))
+
+
 class Deployment:
     """One deployment's running versions, upgrade candidates and requirements (see the module docstring)."""
 
@@ -100,12 +120,149 @@ class Deployment:
                  needs: Callable[[Key, Version], Sequence[Requirement]]) -> None:
         self.running = dict(running)
         self.candidates = {k: list(v) for k, v in candidates.items()}
-        self.needs = needs
+        self._needs = needs
+        self._ncache: Dict[Tuple[Key, Version], tuple] = {}
+        self._reps: Optional[Dict[Key, List[Version]]] = None
+        self._plist: Dict[Key, list] = {}
+
+    # ------------------------------------------------------------------ requirements
+    def requirements(self, key: Key, version: Version) -> tuple:
+        """memoised ``needs`` as a tuple of (required_key, inside, ident)"""
+        c = self._ncache.get((key, version))
+        if c is None:
+            c = tuple(_split(r) for r in self._needs(key, version))
+            self._ncache[(key, version)] = c
+        return c
+
+    def _first_broken(self, after: Dict[Key, Version], moved) -> Optional[Tuple[Key, Key, Callable[[Version], bool]]]:
+        """first (holder, required key, inside) whose requirement on or of a moved package does not hold in ``after``"""
+        for key in self._sorted_keys(after):
+            holder_moved = key in moved
+            for dep, inside, _ in self.requirements(key, after[key]):
+                if (holder_moved or dep in moved):
+                    v = after.get(dep)
+                    if v is None or not inside(v):
+                        return key, dep, inside
+        return None
+
+    def _sorted_keys(self, after):
+        sk = self.__dict__.get("_sk")
+        if sk is None or len(sk) != len(after):
+            sk = self.__dict__["_sk"] = sorted(after)
+        return sk
 
     def broken(self, upgrades: Dict[Key, Version]) -> bool:
-        raise NotImplementedError("closure.Deployment.broken: stub")
+        """True when applying ``upgrades`` together leaves a requirement on or of a moved package broken."""
+        after = dict(self.running)
+        after.update(upgrades)
+        return self._first_broken(after, set(upgrades)) is not None
 
+    # ------------------------------------------------------------------ interchangeable versions
+    def _universe(self) -> None:
+        """collect, per package, the requirement predicates other packages (any version) put on it"""
+        if self._reps is not None:
+            return
+        keys = set(self.running) | set(self.candidates)
+        preds: Dict[Key, Dict[tuple, Callable[[Version], bool]]] = {}
+        for k in keys:
+            vs = ([self.running[k]] if k in self.running else []) + self.candidates.get(k, [])
+            for v in vs:
+                for dep, inside, ident in self.requirements(k, v):
+                    preds.setdefault(dep, {}).setdefault(ident, inside)
+        self._plist = {k: [p for _, p in sorted(d.items(), key=lambda kv: repr(kv[0]))] for k, d in preds.items()}
+        self._reps = {}
+
+    def _classes(self, k: Key) -> List[Version]:
+        """the oldest version of each class of candidate versions of ``k`` that no requirement of this deployment tells
+        apart (computed on first use per package)"""
+        self._universe()
+        out = self._reps.get(k)
+        if out is None:
+            seen = set()
+            out = []
+            for v in self.candidates.get(k, ()):
+                sig = self._signature(k, v)
+                if sig not in seen:
+                    seen.add(sig)
+                    out.append(v)
+            self._reps[k] = out
+        return out
+
+    def _signature(self, key: Key, v: Version):
+        """what the requirements of this deployment can tell about version ``v`` of ``key``: its own requirements and
+        which of the ranges others demand of ``key`` contain it"""
+        plist = self._plist.get(key, ())
+        return (tuple(ident for _, _, ident in self.requirements(key, v)), tuple(bool(p(v)) for p in plist))
+
+    # ------------------------------------------------------------------ search
     def find_sets(self, key: Key, targets: Sequence[Version], *, fixed: Optional[Dict[Key, Version]] = None,
                   accept: Optional[Callable[[Dict[Key, Version]], bool]] = None, limit: int = 1,
                   max_size: Optional[int] = None, budget: Optional[int] = None) -> List[Tuple[Upgrade, ...]]:
-        raise NotImplementedError("closure.Deployment.find_sets: stub")
+        fixed = dict(fixed or {})
+        if key in fixed or key not in self.running or key not in self.candidates or limit < 1:
+            return []
+        max_size = _DEFAULT_MAX_SIZE if max_size is None else max_size
+        nodes_left = [_DEFAULT_BUDGET if budget is None else budget]
+        self._universe()
+        base = dict(self.running)
+        base.update(fixed)
+        locked = set(fixed)
+        # interchangeable targets are tried once (the oldest of each class)
+        sig_seen = set()
+        tlist = []
+        for v in targets:
+            if v not in self.candidates[key]:
+                continue
+            sig = self._signature(key, v)
+            if sig not in sig_seen:
+                sig_seen.add(sig)
+                tlist.append(v)
+        results: List[Tuple[Upgrade, ...]] = []
+        found = set()
+
+        def dfs(chosen: Dict[Key, Version], lim: int, visited: set) -> bool:
+            """returns True when the search must stop (limit reached or budget exhausted)"""
+            if nodes_left[0] <= 0:
+                return True
+            nodes_left[0] -= 1
+            if accept is not None and not accept(chosen):
+                return False
+            after = dict(base)
+            after.update(chosen)
+            moved = locked | set(chosen)
+            pr = self._first_broken(after, moved)
+            if pr is None:
+                fs = frozenset(chosen.items())
+                if fs not in found:
+                    found.add(fs)
+                    results.append(tuple(sorted(chosen.items(), key=lambda kv: kv[0])))
+                return len(results) >= limit
+            if len(chosen) >= lim:
+                return False
+            holder, dep, inside = pr
+            options: List[Tuple[Key, Version]] = []
+            if dep in self.candidates and dep in self.running and dep not in locked and dep not in chosen:
+                options += [(dep, v) for v in self._classes(dep) if inside(v)]
+            if holder in self.candidates and holder not in locked and holder not in chosen:
+                options += [(holder, v) for v in self._classes(holder)]
+            for k, v in options:
+                nxt = dict(chosen)
+                nxt[k] = v
+                fs = frozenset(nxt.items())
+                if fs in visited:
+                    continue
+                visited.add(fs)
+                if dfs(nxt, lim, visited):
+                    return True
+            return False
+
+        for lim in range(1, max_size + 1):
+            visited: set = set()
+            for t in tlist:
+                if dfs({key: t}, lim, visited):
+                    return results
+            if results:
+                # sets of size <= lim were all reached in this deepening round; later rounds only add larger ones
+                if len(results) >= limit:
+                    return results
+        return results

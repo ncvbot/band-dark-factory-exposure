@@ -151,8 +151,8 @@ def post_token(req, app):
     day_value(body["day"])
     if "role" in body and body["role"] not in ("feed", "scanner"):
         raise validation_failed("role must be feed or scanner")
-    if "team_id" in body and not isinstance(body["team_id"], str):
-        raise validation_failed("team_id must be a string")
+    if "team_id" in body and not is_identifier(body["team_id"]):
+        raise validation_failed("team_id is not a valid id")
     key = require_key(req)
 
     def decide(state, body):
