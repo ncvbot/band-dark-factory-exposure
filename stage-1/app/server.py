@@ -1,6 +1,7 @@
 """HTTP plumbing: parse a request, authenticate, route, run under the lock, write the answer."""
 import json
-import threading
+import sys
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl
 
@@ -90,6 +91,7 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as err:
             response = Response(err.status, json.dumps(err.body()))
         except Exception as err:  # never let a bug close the connection without an answer
+            traceback.print_exc(file=sys.stderr)
             response = Response(500, json.dumps({"error": {"code": "internal_error",
                                                            "message": type(err).__name__}}))
         self._send(response)
