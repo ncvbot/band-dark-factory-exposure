@@ -89,8 +89,15 @@ class Model:
                           "scanner_token": "scan-t", "ops_token": "ops-t"})
 
     # ------------------------------------------------------------ version helpers
+    def pk(self, eco, text):
+        c = self.__dict__.setdefault("_pc", {})
+        k = (eco, text)
+        if k not in c:
+            c[k] = ev.parse(eco, text)
+        return c[k]
+
     def vcmp(self, eco, a, b):
-        return ev.cmp(eco, ev.parse(eco, a), ev.parse(eco, b))
+        return ev.cmp(eco, self.pk(eco, a), self.pk(eco, b))
 
     def inside(self, eco, v, rng):
         if rng["introduced"] is not None and self.vcmp(eco, v, rng["introduced"]) < 0:
@@ -103,10 +110,10 @@ class Model:
         return any(self.inside(eco, v, r) for r in ranges)
 
     def find_release(self, eco, pkg, text):
-        for rec in self.releases.get((eco, pkg), []):
-            if self.vcmp(eco, rec["version"], text) == 0:
-                return rec
-        return None
+        idx = self.rindex.get((eco, pkg))
+        if not idx:
+            return None
+        return idx.get(self._canon(eco, text))
 
     # ------------------------------------------------------------ reset
     @staticmethod
@@ -161,6 +168,7 @@ class Model:
             "deployment_id": d["deployment_id"], "team_id": d["team_id"], "criticality": d["criticality"],
             "windows": list(d["windows"]), "packages": {}, "last_scan_day": None} for d in b["deployments"]}
         self.releases = {}      # (eco, pkg) -> [ {version, day, yanked} ]
+        self.rindex = {}        # (eco, pkg) -> {canonical version: record}
         self.advisories = {}
         self.exposures = {}     # (dep, adv) -> {opened_day, fix_by}
         self.plans = {}
@@ -354,7 +362,9 @@ class Model:
         eco = b.get("ecosystem", "plain")
         if self.find_release(eco, b["package"], b["version"]) is not None:
             raise E(409, "already_released")
-        self.releases.setdefault((eco, b["package"]), []).append({"version": b["version"], "day": b["day"], "yanked": False})
+        rec = {"version": b["version"], "day": b["day"], "yanked": False}
+        self.releases.setdefault((eco, b["package"]), []).append(rec)
+        self.rindex.setdefault((eco, b["package"]), {})[self._canon(eco, b["version"])] = rec
         return 201, {"release": {"ecosystem": eco, "package": b["package"], "version": b["version"], "day": b["day"]}}
 
     def _do_yank(self, b, pv, caller):
@@ -526,16 +536,62 @@ class Model:
 
     def usable_versions(self, eco, pkg):
         """released, not yanked, oldest first (ecosystem order)"""
+        import functools
         recs = [r for r in self.releases.get((eco, pkg), []) if not r["yanked"]]
-        return sorted(recs, key=lambda r: __import__("functools").cmp_to_key(lambda x, y: ev.cmp(eco, x, y))(ev.parse(eco, r["version"])))
+        return sorted(recs, key=functools.cmp_to_key(lambda x, y: self.vcmp(eco, x["version"], y["version"])))
 
-    def closers(self, did, aid, day=None):
+    def closers(self, did, aid, usable=None):
         """usable released versions newer than the running one that close exposure (did, aid), oldest first"""
         a = self.advisories[aid]
         eco, pkg = a["ecosystem"], a["package"]
         run = self.deployments[did]["packages"][(eco, pkg)]
-        return [r["version"] for r in self.usable_versions(eco, pkg)
-                if self.vcmp(eco, r["version"], run) > 0 and not self.in_any(eco, r["version"], a["ranges"])]
+        if usable is None:
+            usable = self.usable_versions(eco, pkg)
+        return [r["version"] for r in usable if self.vcmp(eco, r["version"], run) > 0 and not self.in_any(eco, r["version"], a["ranges"])]
+
+    def _canon(self, eco, text):
+        # canonical hashable form of a version (equal versions -> equal values)
+        return repr(self.pk(eco, text))
+
+    def baseline_plan(self, day, slots):
+        """Stage-2 starting policy."""
+        elig = set(self.eligible_deployments(day))
+        usable = {}
+        cands = []
+        for key in self.exposures:
+            did, aid = key
+            if did not in elig:
+                continue
+            a = self.advisories[aid]
+            k = (a["ecosystem"], a["package"])
+            if k not in usable:
+                usable[k] = self.usable_versions(*k)
+            if self.closers(did, aid, usable[k]):
+                cands.append((-self.weight(key, day), did, aid))
+        cands.sort()
+        ups, used = [], set()
+        plain, shared = 0, set()
+        for _, did, aid in cands:
+            a = self.advisories[aid]
+            eco, pkg = a["ecosystem"], a["package"]
+            if (did, eco, pkg) in used:
+                continue
+            for v in self.closers(did, aid, usable[(eco, pkg)]):
+                if eco == "plain":
+                    cost = plain + 1 + len(shared)
+                    grp = None
+                else:
+                    grp = (eco, pkg, self._canon(eco, v))
+                    cost = plain + len(shared) + (0 if grp in shared else 1)
+                if cost <= slots:
+                    ups.append({"deployment_id": did, "ecosystem": eco, "package": pkg, "version": v})
+                    used.add((did, eco, pkg))
+                    if grp is None:
+                        plain += 1
+                    else:
+                        shared.add(grp)
+                    break
+        return ups
 
     def slot_cost(self, upgrades):
         """slots taken: each plain upgrade 1; non-plain upgrades of one package to the same version share one"""
@@ -546,37 +602,8 @@ class Model:
             if eco == "plain":
                 plain += 1
             else:
-                rec = self.find_release(eco, u["package"], u["version"])
-                shared.add((eco, u["package"], ev.parse(eco, u["version"]) if rec is None else self._canon(eco, u["version"])))
+                shared.add((eco, u["package"], self._canon(eco, u["version"])))
         return plain + len(shared)
-
-    def _canon(self, eco, text):
-        # canonical hashable form of a version (equal versions -> equal values)
-        k = ev.parse(eco, text)
-        return json.dumps(k, sort_keys=True, default=list)
-
-    def baseline_plan(self, day, slots):
-        """Stage-2 starting policy."""
-        elig = set(self.eligible_deployments(day))
-        cands = []
-        for key in self.exposures:
-            did, aid = key
-            if did in elig and self.closers(did, aid):
-                cands.append((-self.weight(key, day), did, aid))
-        cands.sort()
-        ups, used = [], set()
-        for _, did, aid in cands:
-            a = self.advisories[aid]
-            eco, pkg = a["ecosystem"], a["package"]
-            if (did, eco, pkg) in used:
-                continue
-            for v in self.closers(did, aid):
-                trial = ups + [{"deployment_id": did, "ecosystem": eco, "package": pkg, "version": v}]
-                if self.slot_cost(trial) <= slots:
-                    ups = trial
-                    used.add((did, eco, pkg))
-                    break
-        return ups
 
     def plan_violations(self, day, slots, upgrades):
         """Rules 3 and 4 with slots, yanks and freezes.  Returns a list of problems."""
