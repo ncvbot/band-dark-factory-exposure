@@ -5,8 +5,10 @@ Order after the caller, path ids and body were checked: repeated key, stale_time
 import base64
 import json
 import zlib
+from bisect import bisect_left
 
 from .errors import ApiError, validation_failed
+from .models import event_key
 from .router import Response, fingerprint
 from .validation import idempotency_key
 
@@ -23,25 +25,27 @@ def pack_body(text: str) -> str:
     return "z:" + base64.b64encode(zlib.compress(text.encode("utf-8"), 1)).decode("ascii")
 
 
-def scan_reference(dep, index: int) -> str:
-    """What the store keeps of a scan's answer: not the list, which the scan log has, but where
-    to find it ("r|" and fields: deployment, scan number, criticality, windows)."""
-    return "r|%s|%d|%d|%s" % (dep.deployment_id, index, dep.criticality,
-                              ",".join(str(w) for w in dep.windows))
+def scan_reference(dep, day: int, seq: int) -> str:
+    """What the store keeps of a scan's answer when the scan was the last of its deployment: not
+    the list, which the scan log has, but where to find it ("r|" and fields: deployment, the
+    scan's day and acceptance number, criticality, windows)."""
+    return "r|%s|%d|%d|%d|%s" % (dep.deployment_id, day, seq, dep.criticality,
+                                 ",".join(str(w) for w in dep.windows))
 
 
 def unpack_body(stored: str, state=None) -> str:
     if stored.startswith("z:"):
         return zlib.decompress(base64.b64decode(stored[2:])).decode("utf-8")
     if stored.startswith("r|"):
-        _, dep_id, index, criticality, windows = stored.split("|")
-        index, criticality = int(index), int(criticality)
+        _, dep_id, day, seq, criticality, windows = stored.split("|")
+        day, seq, criticality = int(day), int(seq), int(criticality)
         windows = [int(w) for w in windows.split(",")]
         dep = state.deployments[dep_id]
+        index = bisect_left(dep.scan_keys, event_key(day, seq))
         record = {"deployment_id": dep_id, "team_id": dep.team_id, "criticality": criticality,
                   "windows": windows,
                   "packages": dep.package_records(dep.packages_at_index(index)),
-                  "last_scan_day": dep.scan_days[index]}
+                  "last_scan_day": day}
         return json.dumps({"deployment": record}, separators=(",", ":"))
     return stored
 
@@ -51,7 +55,10 @@ def require_key(req) -> str:
     return idempotency_key(req.headers.get("Idempotency-Key"))
 
 
-def run(req, app, key, body, decide) -> Response:
+LATE_SCAN_DAYS = 14         # a scan may be this many days below the highest accepted day
+
+
+def run(req, app, key, body, decide, late_window=0) -> Response:
     """Answer a change request.
 
     `decide(state, body)` checks the state the request needs and returns
@@ -68,7 +75,8 @@ def run(req, app, key, body, decide) -> Response:
                            "the key was used for a different request")
         return Response(prior[1], unpack_body(prior[2], state))
     try:
-        if body["day"] < state.day:
+        lowest = state.day if not late_window else max(state.day - late_window, state.floor)
+        if body["day"] < lowest:
             raise ApiError(409, "stale_time", "day is lower than the highest accepted day")
         made = decide(state, body)
         event, status, payload = made[:3]

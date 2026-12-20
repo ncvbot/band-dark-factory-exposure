@@ -3,6 +3,7 @@
 Every request runs under `lock`. A change is journaled first, then applied; the server flushes the
 journal to disk (callers waiting together share one flush) before it answers, so a process killed at any moment never loses an answer it has given.
 """
+import hashlib
 import threading
 
 from . import snapshot
@@ -19,21 +20,7 @@ class App:
 
     # -- startup ------------------------------------------------------------------------
     def _replay(self, records):
-        for rec in records:
-            ev = rec.get("ev")
-            if ev is not None:
-                self._apply(ev)
-            entry = rec.get("idem")
-            if entry is not None:
-                self.state.idem[(entry[0], entry[1])] = [entry[2], entry[3], entry[4]]
-
-    def _apply(self, ev: dict):
-        if ev["op"] == "reset":
-            self.state.reset_to(ev["fixture"])
-        elif ev["op"] == "import":
-            snapshot.restore(self.state, ev["doc"])
-        else:
-            self.state.apply(ev)
+        self.replay_into(self.state, records)
 
     # -- changes (call with the lock held) --------------------------------------------------
     def commit(self, ev, idem=None):
@@ -43,6 +30,39 @@ class App:
             self.state.apply(ev)
         if idem is not None:
             self.state.idem[(idem[0], idem[1])] = [idem[2], idem[3], idem[4]]
+
+    def replay_into(self, state, records):
+        """Apply logged records (as the journal holds them) to `state`."""
+        for rec in records:
+            if not isinstance(rec, dict) or set(rec) - {"ev", "idem"}:
+                raise ValueError("not a record")
+            ev = rec.get("ev")
+            if ev is not None:
+                if ev["op"] == "reset":
+                    state.reset_to(ev["fixture"])
+                elif ev["op"] == "import":
+                    snapshot.restore(state, ev["doc"])
+                else:
+                    state.apply(ev)
+            entry = rec.get("idem")
+            if entry is not None:
+                if not (isinstance(entry, list) and len(entry) == 5):
+                    raise ValueError("not an idempotency entry")
+                state.idem[(entry[0], entry[1])] = [entry[2], entry[3], entry[4]]
+
+    def replace_with_log(self, records):
+        """Import of this service's own export: replay the records on a fresh state, and when
+        they all apply, make them the journal."""
+        scratch = State()
+        self.replay_into(scratch, records)
+        self.journal.replace_records(records)
+        self.state = scratch
+
+    def export_text(self) -> str:
+        """The journal as a document: the records and a digest of them."""
+        body = b"[" + b",".join(self.journal.lines()) + b"]"
+        return ('{"format":"exposure-log","version":5,"digest":"%s","records":%s}'
+                % (hashlib.sha256(body).hexdigest(), body.decode("utf-8")))
 
     def replace_all(self, ev: dict):
         """Reset or import: the journal becomes this one event."""

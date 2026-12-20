@@ -1,5 +1,5 @@
 """Releases, yanks and advisories (spec sections 6 and 7 and stage 2); the feed's endpoints."""
-from .errors import ApiError, not_found
+from .errors import ApiError, not_found, validation_failed
 from .mutation import require_key, run
 from .router import reply, route
 from .validation import (check_fields, day_value, identifier, int_in, optional_ecosystem,
@@ -71,7 +71,8 @@ def post_advisory(req, app):
             raise ApiError(409, "already_exists", "that advisory already exists")
         advisory = {"advisory_id": advisory_id, "ecosystem": ecosystem, "package": package,
                     "ranges": ranges, "severity": severity, "likelihood": likelihood,
-                    "published_day": body["day"], "exploited_day": None}
+                    "published_day": body["day"], "exploited_day": None, "amended_day": None,
+                    "withdrawn_day": None}
         event = {"op": "advisory", "advisory_id": advisory_id, "ecosystem": ecosystem,
                  "package": package, "ranges": ranges, "severity": severity,
                  "likelihood": likelihood, "day": body["day"]}
@@ -85,15 +86,73 @@ def post_exploited(req, app):
     if advisory is None:
         raise not_found("no such advisory")
     body = req.json_body()
+    check_fields(body, required=("day",), optional=("since",))
+    day_value(body["day"])
+    if "since" in body:
+        int_in(body["since"], 0, body["day"], "since")
+    idem = require_key(req)
+
+    def decide(state, body):
+        if advisory.withdrawn_day is not None:
+            raise ApiError(409, "withdrawn", "that advisory is withdrawn")
+        if advisory.exploited_day is not None:
+            raise ApiError(409, "already_exploited", "that advisory is already flagged")
+        since = body.get("since", body["day"])
+        if since < advisory.published_day:
+            raise ApiError(409, "before_publication", "since is before the advisory was published")
+        event = {"op": "exploited", "advisory_id": advisory.advisory_id, "day": body["day"]}
+        if "since" in body:
+            event["since"] = since
+        return event, 200, {"advisory": advisory.to_json(exploited_day=since)}
+    return run(req, app, idem, body, decide)
+
+
+@route("POST", r"/advisories/([^/]*)/amendments", ("feed",))
+def post_amendment(req, app):
+    advisory = app.state.advisories.get(req.groups[0])
+    if advisory is None:
+        raise not_found("no such advisory")
+    body = req.json_body()
+    check_fields(body, required=("day",), optional=("ranges", "severity"))
+    day_value(body["day"])
+    if "ranges" not in body and "severity" not in body:
+        raise validation_failed("an amendment needs ranges or severity")
+    ranges = [r.to_json() for r in ranges_value(advisory.pk[0], body["ranges"])] \
+        if "ranges" in body else None
+    severity = int_in(body["severity"], 0, 100, "severity") if "severity" in body else None
+    idem = require_key(req)
+
+    def decide(state, body):
+        if advisory.withdrawn_day is not None:
+            raise ApiError(409, "withdrawn", "that advisory is withdrawn")
+        event = {"op": "amend", "advisory_id": advisory.advisory_id, "day": body["day"]}
+        record = advisory.to_json()
+        if ranges is not None:
+            event["ranges"] = record["ranges"] = ranges
+        if severity is not None:
+            event["severity"] = record["severity"] = severity
+        record["amended_day"] = body["day"]
+        return event, 200, {"advisory": record}
+    return run(req, app, idem, body, decide)
+
+
+@route("POST", r"/advisories/([^/]*)/withdrawal", ("feed",))
+def post_withdrawal(req, app):
+    advisory = app.state.advisories.get(req.groups[0])
+    if advisory is None:
+        raise not_found("no such advisory")
+    body = req.json_body()
     check_fields(body, required=("day",))
     day_value(body["day"])
     idem = require_key(req)
 
     def decide(state, body):
-        if advisory.exploited_day is not None:
-            raise ApiError(409, "already_exploited", "that advisory is already flagged")
-        event = {"op": "exploited", "advisory_id": advisory.advisory_id, "day": body["day"]}
-        return event, 200, {"advisory": advisory.to_json(exploited_day=body["day"])}
+        if advisory.withdrawn_day is not None:
+            raise ApiError(409, "withdrawn", "that advisory is withdrawn")
+        record = advisory.to_json()
+        record["withdrawn_day"] = body["day"]
+        return {"op": "withdraw", "advisory_id": advisory.advisory_id, "day": body["day"]}, 200, \
+            {"advisory": record}
     return run(req, app, idem, body, decide)
 
 

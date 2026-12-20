@@ -93,15 +93,27 @@ class Journal:
 
     def replace(self, record: dict) -> None:
         """Atomically make the journal hold only `record` (reset and import)."""
+        self.replace_records([record])
+
+    def replace_records(self, records) -> None:
+        """Atomically make the journal hold exactly these records."""
         with self.sync_lock:
             tmp = self.path + ".tmp"
             with open(tmp, "wb") as handle:
-                handle.write(self._encode(record))
+                for record in records:
+                    handle.write(self._encode(record))
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self.path)
             self._sync_dir()
             self._open()
-            self.records = 1
+            self.records = len(records)
             self.written += 1
             self.durable = self.written
+
+    def lines(self) -> list:
+        """The records as the raw JSON text of each line (call with the application lock held)."""
+        if not os.path.exists(self.path):
+            return []
+        with open(self.path, "rb") as handle:
+            return [line.rstrip(b"\n") for line in handle]

@@ -1,10 +1,11 @@
 """Deployments, scans, changes, exposures, summary and tokens (spec sections 5, 8, 9, 11)."""
 import re
+from bisect import bisect_right
 
-from . import history
-
+from . import moments
 from .errors import ApiError, not_found, validation_failed
-from .mutation import require_key, run, scan_reference
+from .models import event_key
+from .mutation import LATE_SCAN_DAYS, require_key, run, scan_reference
 from .router import query_params, reply, route
 from .validation import (check_fields, criticality_value, day_value, ecosystem_value,
                          int_in, is_identifier, object_value, optional_ecosystem, package_name,
@@ -25,7 +26,7 @@ def as_of_value(state, text):
     day; None when the read is not of the past."""
     if text is None:
         return None
-    if re.fullmatch(r"[0-9]{1,9}", text) is None or not state.floor <= int(text) <= state.day:
+    if re.fullmatch(r"[0-9]{1,18}", text) is None or not state.floor <= int(text) <= state.day:
         raise validation_failed("as_of must be a day from %d to %d" % (state.floor, state.day))
     return int(text)
 
@@ -64,17 +65,24 @@ def post_scan(req, app):
             if state.release_of(pk, key) is None:
                 raise ApiError(409, "unknown_release",
                                f"{pk[0]} {pk[1]} {text} is not released")
-        old = dep.packages
-        record = dep.to_json()
-        record["packages"] = dep.package_records(running)
-        record["last_scan_day"] = body["day"]
-        event = {"op": "scan", "deployment_id": dep.deployment_id, "day": body["day"],
+        day = body["day"]
+        seq = state.seq + 1                  # the acceptance number this scan will get
+        pos = bisect_right(dep.scan_keys, event_key(day, seq))
+        before = dep.packages_at_index(pos - 1) if pos else {}
+        event = {"op": "scan", "deployment_id": dep.deployment_id, "day": day,
                  "set": [[eco, name, running[(eco, name)][1]] for eco, name in sorted(running)
-                         if (eco, name) not in old or old[(eco, name)][1] != running[(eco, name)][1]],
-                 "del": [[eco, name] for eco, name in sorted(old) if (eco, name) not in running]}
-        kept = scan_reference(dep, len(dep.scan_log))
+                         if (eco, name) not in before or before[(eco, name)][1] != running[(eco, name)][1]],
+                 "del": [[eco, name] for eco, name in sorted(before) if (eco, name) not in running]}
+        # The answer shows the deployment as it is after this scan: a scan that is not the last in
+        # the order of its deployment's scans changes what it runs only until the next one.
+        last = pos == len(dep.scans)
+        record = dep.to_json()
+        if last:
+            record["packages"] = dep.package_records(running)
+        record["last_scan_day"] = day if dep.last_scan_day is None else max(day, dep.last_scan_day)
+        kept = scan_reference(dep, day, seq) if last and day >= state.day else None
         return event, 200, {"deployment": record}, kept
-    return run(req, app, idem, body, decide)
+    return run(req, app, idem, body, decide, late_window=LATE_SCAN_DAYS)
 
 
 @route("POST", r"/deployments/([^/]*)/changes", ("ops",))
@@ -101,10 +109,27 @@ def post_change(req, app):
     return run(req, app, key, body, decide)
 
 
+def read_view(state, params):
+    """(as_of, cut) of a read: the day asked for and, with `known`, the acceptance number the log
+    is cut at (None for the log as it stands). Both None for a read of the present."""
+    as_of = as_of_value(state, params.get("as_of"))
+    known = params.get("known")
+    if known is not None:
+        if (as_of is None or re.fullmatch(r"[0-9]{1,18}", known) is None
+                or not as_of <= int(known) <= state.day):
+            raise validation_failed("known must be a day from as_of to %d, with as_of" % state.day)
+        cut = state.cut_for(int(known))
+    else:
+        cut = None
+    if as_of is not None and as_of == state.day and cut is None:
+        as_of = None
+    return as_of, cut
+
+
 @route("GET", r"/exposures", ("team", "ops"))
 def get_exposures(req, app):
-    params = query_params(req.query, ("deployment_id", "limit", "after", "ecosystem", "as_of"))
-    ecosystem = ecosystem_value(params["ecosystem"]) if "ecosystem" in params else None
+    params = query_params(req.query, ("deployment_id", "limit", "after", "ecosystem", "as_of",
+                                      "known"))
     limit = 100
     if "limit" in params:
         text = params["limit"]
@@ -118,19 +143,22 @@ def get_exposures(req, app):
             raise validation_failed("after must be <deployment_id>/<advisory_id>")
         after = (parts[0], parts[1])
     state = app.state
-    as_of = as_of_value(state, params.get("as_of"))
+    as_of, cut = read_view(state, params)
+    ecosystem = ecosystem_value(params["ecosystem"]) if "ecosystem" in params else None
     team_id = req.caller.team_id if req.caller.role == "team" else None
     deployment_id = params.get("deployment_id")
     if deployment_id is not None:
         dep = state.deployments.get(deployment_id)
         if dep is None or (team_id is not None and dep.team_id != team_id):
             raise not_found("no such deployment")
-    if as_of is None or as_of == state.day:
+    if as_of is None:
         rows = state.index.page(state.deployment_ids, team_id, state.deployments, deployment_id,
                                 after, limit, ecosystem)
-        shown = [ex.to_json(state.day) for ex in rows[:limit]]
+        shown = [ex.to_json(state.day, state.accepted_until(
+            ex.deployment.deployment_id, ex.advisory.advisory_id, state.day) if ex.accepted else None)
+            for ex in rows[:limit]]
     else:
-        rows = history.page_as_of(state, as_of, team_id, deployment_id, after, limit, ecosystem)
+        rows = moments.page(state, as_of, cut, team_id, deployment_id, after, limit, ecosystem)
         shown = rows[:limit]
     return reply(200, {"exposures": shown, "has_more": len(rows) > limit})
 
@@ -138,11 +166,10 @@ def get_exposures(req, app):
 @route("GET", r"/summary", ("ops",))
 def get_summary(req, app):
     state = app.state
-    as_of = as_of_value(state, query_params(req.query, ("as_of",)).get("as_of"))
-    if as_of is None or as_of == state.day:
+    as_of, cut = read_view(state, query_params(req.query, ("as_of", "known")))
+    if as_of is None:
         return reply(200, state.index.summary(state.day))
-    found = state.index.summary_as_of(as_of)
-    return reply(200, found if found is not None else history.summary_derived(state, as_of))
+    return reply(200, moments.summary(state, as_of, cut))
 
 
 @route("POST", r"/tokens", ("ops",))
@@ -195,4 +222,29 @@ def post_freeze(req, app):
         freeze = {"deployment_id": dep.deployment_id, "from": body["from"],
                   "until": body["until"], "day": body["day"]}
         return dict(freeze, op="freeze"), 201, {"freeze": freeze}
+    return run(req, app, idem, body, decide)
+
+
+@route("POST", r"/acceptances", ("team", "ops"))
+def post_acceptance(req, app):
+    body = req.json_body()
+    check_fields(body, required=("deployment_id", "advisory_id", "until", "day"))
+    for name in ("deployment_id", "advisory_id"):
+        if not is_identifier(body[name]):
+            raise validation_failed(f"{name} is not a valid id")
+    day_value(body["day"])
+    int_in(body["until"], body["day"], None, "until")
+    idem = require_key(req)
+
+    def decide(state, body):
+        dep = state.deployments.get(body["deployment_id"])
+        if dep is None or (req.caller.role == "team" and dep.team_id != req.caller.team_id):
+            raise not_found("no such deployment")
+        if body["advisory_id"] not in state.index.of_deployment(dep.deployment_id):
+            raise ApiError(409, "not_exposed", "the deployment has no open exposure to that advisory")
+        acceptance = {"deployment_id": dep.deployment_id, "advisory_id": body["advisory_id"],
+                      "from": body["day"], "until": body["until"]}
+        event = {"op": "acceptance", "deployment_id": dep.deployment_id,
+                 "advisory_id": body["advisory_id"], "day": body["day"], "until": body["until"]}
+        return event, 201, {"acceptance": acceptance}
     return run(req, app, idem, body, decide)

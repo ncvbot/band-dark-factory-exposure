@@ -1,5 +1,6 @@
 """Health and the /_test/ endpoints: reset, export, import (spec sections 4 and 13)."""
 import gc
+import hashlib
 import json
 
 from . import snapshot
@@ -45,6 +46,17 @@ def validate_fixture(body) -> dict:
             "scanner_token": body["scanner_token"], "ops_token": body["ops_token"]}
 
 
+def log_records(doc) -> list:
+    """The records of this service's own export, once the document is known to be unchanged."""
+    if (set(doc) != {"format", "version", "digest", "records"} or doc["version"] != 5
+            or not isinstance(doc["records"], list) or not isinstance(doc["digest"], str)):
+        raise ValueError("not an export of this service")
+    body = json.dumps(doc["records"], separators=(",", ":")).encode("utf-8")
+    if hashlib.sha256(body).hexdigest() != doc["digest"]:
+        raise ValueError("the document was changed")
+    return doc["records"]
+
+
 @route("GET", r"/health", None)
 def health(req, app):
     return reply(200, {"status": "ok"})
@@ -62,7 +74,7 @@ def export(req, app):
     was_enabled = gc.isenabled()
     gc.disable()                    # the document is built from long-lived records: nothing to collect
     try:
-        return Response(200, snapshot.build(app.state))
+        return Response(200, app.export_text())
     finally:
         if was_enabled:
             gc.enable()
@@ -75,8 +87,11 @@ def import_state(req, app):
     try:
         doc = req.json_body()
         try:
-            app.replace_all({"op": "import", "doc": doc})
-        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            if isinstance(doc, dict) and doc.get("format") == "exposure-log":
+                app.replace_with_log(log_records(doc))
+            else:
+                app.replace_all({"op": "import", "doc": doc})
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, IndexError):
             raise validation_failed("not a state document of this service") from None
         gc.freeze()                 # the imported state is not scanned by the next collections
     finally:
