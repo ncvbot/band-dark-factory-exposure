@@ -1,5 +1,6 @@
 """HTTP plumbing: parse a request, authenticate, route, run under the lock, write the answer."""
 import json
+import socket
 import sys
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +11,9 @@ from .errors import ApiError, not_found
 from .router import Request, Response
 
 MAX_BODY = 512 * 1024 * 1024
+_REASONS = {200: "OK", 201: "Created", 204: "No Content", 401: "Unauthorized", 403: "Forbidden",
+            404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
+            422: "Unprocessable Entity", 500: "Internal Server Error"}
 
 
 class ExposureServer(ThreadingHTTPServer):
@@ -104,20 +108,27 @@ class Handler(BaseHTTPRequestHandler):
                                                            "message": type(err).__name__}}))
         self._send(response)
 
+    def setup(self):
+        super().setup()
+        # Headers and body go out in one send; with delayed acknowledgements and Nagle's
+        # algorithm a second small send would wait ~40 ms for the first one's ACK.
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
     def _send(self, response: Response):
         if response.status == 204:
             data = b""
         else:
             data = response.raw if response.raw is not None else response.text.encode("utf-8")
-        self.send_response(response.status)
+        head = ["HTTP/1.1 %d %s" % (response.status, _REASONS.get(response.status, "OK")),
+                "Server: exposure", "Date: " + self.date_time_string()]
         if response.status != 204:
-            self.send_header("Content-Type", response.content_type)
+            head.append("Content-Type: " + response.content_type)
             if response.raw is not None:
-                self.send_header("Cache-Control", "no-cache")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        if data:
-            self.wfile.write(data)
+                head.append("Cache-Control: no-cache")
+        head.append("Content-Length: %d" % len(data))
+        if self.close_connection:
+            head.append("Connection: close")
+        self.wfile.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + data)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
 
