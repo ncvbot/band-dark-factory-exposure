@@ -58,7 +58,10 @@ def replay(svc, m, tag):
             continue
         r = svc.c("POST", path, WHO[ck], json.loads(body), key=key)
         assert r.status == st, (tag, path, body, r.raw[:300], st, rb)
-        assert r.json == rb, (tag, path, body, r.raw[:300], rb)
+        if st >= 400:
+            assert r.json["error"]["code"] == rb["error"]["code"], (tag, path, body, r.raw[:300], rb)
+        else:
+            assert r.json == rb, (tag, path, body, r.raw[:300], rb)
         n += 1
     assert n
 

@@ -36,6 +36,10 @@ def s3_state(state):
     s = copy.deepcopy(state)
     for e in s["exposures"]["exposures"]:
         e["via"] = [e["package"]]
+        e["accepted_until"] = None                                                         # stage 4
+    for a in s["advisories"].values():
+        if "advisory" in a:
+            a["advisory"].update(amended_day=None, withdrawn_day=None)
     return s
 
 

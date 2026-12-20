@@ -36,12 +36,14 @@ def s2_state(state):
     for e in s["exposures"]["exposures"]:
         e["ecosystem"] = "plain"
         e["via"] = [e["package"]]                 # stage 3: nothing requires anything, every package is top-level
+        e["accepted_until"] = None                # stage 4
     for d in s["deployments"].values():
         for p in d["deployment"]["packages"]:
             p["ecosystem"] = "plain"
     for a in s["advisories"].values():
         if "advisory" in a:
             a["advisory"]["ecosystem"] = "plain"
+            a["advisory"].update(amended_day=None, withdrawn_day=None)       # stage 4
     return s
 
 

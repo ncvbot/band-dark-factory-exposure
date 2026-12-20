@@ -122,23 +122,30 @@ def test_late_scan_rule_after_import(tag):
 
 
 @pytest.mark.parametrize("tag", TAGS)
-def test_as_of_and_known_lower_bound_after_import(tag):
+def test_history_kept_and_known_lower_bound_after_import(tag):
     raw, meta = load(tag)
     imp(raw)
     H = meta["state"]["summary"]["day"]
+    # the stage-3 document holds the history: every past day reads as the stage-3 service showed it
+    for d, want in meta["state"]["as_of"].items():
+        d = int(d)
+        w = norm(s4(want))
+        assert norm(get("/summary", S3_OPS, query={"as_of": d}).json) == w["summary"], d
+        assert norm(get("/exposures", S3_OPS, query={"as_of": d, "limit": 500}).json) == w["exposures"], d
+        assert norm(get("/deployments/d1", S3_OPS, query={"as_of": d}).json) == w["d1"], d
+        if d <= H:
+            assert norm(get("/summary", S3_OPS, query={"as_of": d, "known": H}).json) == w["summary"], d
+            assert norm(get("/exposures", S3_OPS, query={"as_of": d, "known": H, "limit": 500}).json) == w["exposures"], d
+    # known must be at least the highest recorded day
     for bad in (0, 1, H - 1):
         for path in ("/summary", "/exposures"):
-            assert_err(get(path, S3_OPS, query={"as_of": bad}), 422, "validation_failed")
-            assert_err(get(path, S3_OPS, query={"as_of": bad, "known": H}), 422, "validation_failed")
-            assert_err(get(path, S3_OPS, query={"as_of": H, "known": bad}), 422, "validation_failed")
-        assert_err(get("/deployments/d1", S3_OPS, query={"as_of": bad}), 422, "validation_failed")
+            assert_err(get(path, S3_OPS, query={"as_of": 0, "known": bad}), 422, "validation_failed")
+            assert_err(get(path, S3_OPS, query={"as_of": bad, "known": bad}), 422, "validation_failed")
     for path in ("/summary", "/exposures"):
         assert get(path, S3_OPS, query={"as_of": H, "known": H}).status == 200
         assert_err(get(path, S3_OPS, query={"as_of": H, "known": H + 1}), 422, "validation_failed")
-    s = get("/summary", S3_OPS, query={"as_of": H, "known": H})
-    assert s.json == meta["state"]["summary"]
-    assert exposures(S3_OPS, as_of=H, known=H, limit=500)["exposures"] == s4(meta["state"]["exposures"])["exposures"]
-    assert get("/deployments/d1", S3_OPS, query={"as_of": H}).json == meta["state"]["deployments"]["d1"]
+        assert_err(get(path, S3_OPS, query={"known": H}), 422, "validation_failed")
+    assert_err(get("/summary", S3_OPS, query={"as_of": H + 1}), 422, "validation_failed")
 
 
 @pytest.mark.parametrize("tag", TAGS)
@@ -207,7 +214,8 @@ def test_export_of_imported_state_round_trips_with_history(tag):
     assert norm(read_state()) == before
     for (a_, k_), v in views.items():
         assert (get("/summary", S3_OPS, query={"as_of": a_, "known": k_}).json, exposures(S3_OPS, as_of=a_, known=k_, limit=500)) == v
-    assert_err(get("/summary", S3_OPS, query={"as_of": H - 1}), 422, "validation_failed")
+    assert get("/summary", S3_OPS, query={"as_of": H - 1}).status == 200
+    assert_err(get("/summary", S3_OPS, query={"as_of": H - 1, "known": H - 1}), 422, "validation_failed")
     r = call("POST", "/releases", S3_FEED, {"package": "libq", "version": "1.0.0", "day": H + 2}, key="rt-1")
     assert r.status == 201
     assert call("POST", "/advisories/A1/amendments", S3_FEED, {"day": H + 3, "severity": 91}, key="rt-4").status == 200
@@ -275,7 +283,8 @@ def test_imported_stage3_state_survives_kill9(svc, tag):
     for d in meta["done"][:15]:
         r = svc.c("POST", d["path"], cur(d["token"]), d["body"], key=d["key"])
         assert (r.status, r.json) == (d["status"], d["response"])
-    assert svc.g("/summary", S3_OPS, query={"as_of": H - 1}).status == 422
+    assert svc.g("/summary", S3_OPS, query={"as_of": H - 1}).status == 200
+    assert svc.g("/summary", S3_OPS, query={"as_of": H, "known": H - 1}).status == 422
     assert svc.g("/summary", S3_OPS, query={"as_of": H, "known": H}).status == 200
     assert svc.p("/deployments/d1/scans", S3_SCAN_NEW, {"day": H - 1, "packages": []}, key="late-after-import").status == 409
     r = svc.p("/releases", S3_FEED, {"package": "libq", "version": "1.0.0", "day": H + 1}, key="after")
@@ -286,4 +295,4 @@ def test_imported_stage3_state_survives_kill9(svc, tag):
     assert svc.p("/releases", S3_FEED, {"package": "libq", "version": "1.0.0", "day": H + 1}, key="after").json == r.json
     assert svc.p("/deployments/d2/scans", S3_SCAN_NEW, {"day": H, "packages": []}, key="late-ok").json == r2.json
     assert svc.p("/deployments/d1/scans", S3_SCAN_NEW, {"day": H - 1, "packages": []}, key="late-after-import").status == 409
-    assert svc.g("/summary", S3_OPS, query={"as_of": H - 1}).status == 422
+    assert svc.g("/summary", S3_OPS, query={"as_of": H - 1}).status == 200

@@ -68,8 +68,9 @@ Items marked [AMB] are ambiguity choices (listed at the end); tests do not depen
 
 ## 9. Import of a stage-3 export (`POST /_test/import`)
 - the document of the FINAL stage-3 service (also one taken after kill -9 and one with 180 days of history) is accepted: 204; advisories read `amended_day: null`, `withdrawn_day: null`; no acceptances; every exposure has `accepted_until: null`; the quarter continues (highest day, plans, scans, tokens, freezes, yanks, idempotency table: completed responses repeated EXACTLY as completed, byte for byte, including old advisory records without the new fields as the stage-3 service wrote them).
-- after such an import: a scan with day < the highest day the document records -> 409 stale_time (no 14-day window below it); a scan >= that day and >= highest-14 works; `known` and `as_of` below that day -> 422 (stage 3 rule kept for as_of).
-- history before the import is not available; later amendments/late scans work and are readable through as_of/known from the recorded day on.
+- after such an import: a scan with day < the highest day the document records -> 409 stale_time (no 14-day window below it); a scan >= that day and >= highest-14 works; `known` below that day -> 422 (also `as_of` > ... as always).
+- the stage-3 document carries the history: `as_of` for ANY day 0..highest works after the import and shows exactly what the stage-3 service showed (nothing in the written text lowers the as_of floor for stage-3 documents; the as_of floor of stage 3 was for stage-2 documents, which hold no history). `known` has no recorded acceptance order below the document's highest day: `known` < that day -> 422, `known` >= that day: the view as_of in the imported + later history.
+- (stage-2 and stage-1 documents keep their older rules: `as_of` below the recorded highest day -> 422.)
 - tampered stage-3 document (junk, truncation, wrong types, `{}`, reset-shaped body, missing key) -> 422 and nothing changes; stage-1/stage-2 exports are still accepted (older rules).
 - the stage-4 service's OWN export holds the full log (ordered, with acceptance order, acceptances, amendments, withdrawals); import of it restores every as_of/known view byte-identically, and replays old responses exactly.
 
