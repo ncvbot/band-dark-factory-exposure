@@ -59,15 +59,18 @@ def reset(req, app):
 
 @route("GET", r"/_test/export", None)
 def export(req, app):
+    was_enabled = gc.isenabled()
     gc.disable()                    # the document is built from long-lived records: nothing to collect
     try:
         return Response(200, snapshot.build(app.state))
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
 
 
 @route("POST", r"/_test/import", None)
 def import_state(req, app):
+    was_enabled = gc.isenabled()
     gc.disable()
     try:
         doc = req.json_body()
@@ -75,6 +78,8 @@ def import_state(req, app):
             app.replace_all({"op": "import", "doc": doc})
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise validation_failed("not a state document of this service") from None
+        gc.freeze()                 # the imported state is not scanned by the next collections
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
     return Response(204)
