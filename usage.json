@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/kevin/band/band-work/exposure/result-f",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 2890,
+      "cache_write": 7025524,
+      "cache_read": 524938370,
+      "output": 1801710,
+      "first": "2026-12-19T17:44:26.399Z",
+      "last": "2026-12-20T07:49:11.489Z",
+      "sessions": 4
+    }
+  }
+}
