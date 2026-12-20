@@ -217,5 +217,5 @@ def test_exposure_object_has_via_always():
     must(scan("d1", [("libz", "1.0.0")], 1), 200)
     must(adv("A1", "libz", [(None, None)], day=1), 201)
     e = exp_list()[0]
-    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via", "opened_day", "fix_by", "exploited", "overdue"}
+    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "version", "via", "opened_day", "fix_by", "exploited", "overdue", "accepted_until"}
     assert isinstance(e["via"], list) and all(isinstance(x, str) for x in e["via"])

@@ -22,7 +22,7 @@ import uuid
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "reference"))
-import model3 as refmodel  # noqa: E402
+import model4 as refmodel  # noqa: E402
 
 BASE_URL = os.environ.get("EXPOSURE_BASE_URL", "http://127.0.0.1:8080")
 _u = urllib.parse.urlparse(BASE_URL)

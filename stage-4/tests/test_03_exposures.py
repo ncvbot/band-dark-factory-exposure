@@ -18,7 +18,7 @@ def test_advisory_response_and_conflicts():
     b = {"advisory_id": "A1", "package": "libz", "ranges": rs, "severity": 75, "likelihood": 120, "day": 3}
     r = post("/advisories", FEED, b)
     assert r.status == 201
-    exp = {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": rs, "severity": 75, "likelihood": 120, "published_day": 3, "exploited_day": None}
+    exp = {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": rs, "severity": 75, "likelihood": 120, "published_day": 3, "exploited_day": None, "amended_day": None, "withdrawn_day": None}
     assert r.json == {"advisory": exp}
     assert get("/advisories/A1", OPS).json == {"advisory": exp}
     # package without any release is fine, duplicate id is refused (even different content, later day)
@@ -56,8 +56,8 @@ def test_exposure_opens_at_publication_for_current_runners():
     must(adv("A1", "libz", [("1.0.0", "1.2.0")], sev=75, day=6), 201)
     got = exp_list()
     assert got == [
-        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "via": ["libz"], "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False},
-        {"deployment_id": "d3", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.1.0", "via": ["libz"], "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False}]
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.0.0", "via": ["libz"], "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False, "accepted_until": None},
+        {"deployment_id": "d3", "advisory_id": "A1", "ecosystem": "plain", "package": "libz", "version": "1.1.0", "via": ["libz"], "opened_day": 6, "fix_by": 36, "exploited": False, "overdue": False, "accepted_until": None}]
 
 
 def test_exposure_opens_at_scan_day():
@@ -360,7 +360,7 @@ def test_team_isolation_in_exposures():
 def test_exposure_object_fields():
     _many_exposures(ids=("d1",), advs=("A1",))
     e = exp_list()[0]
-    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "via", "version", "opened_day", "fix_by", "exploited", "overdue"}
+    assert set(e) == {"deployment_id", "advisory_id", "ecosystem", "package", "via", "version", "opened_day", "fix_by", "exploited", "overdue", "accepted_until"}
     assert isinstance(e["exploited"], bool) and isinstance(e["overdue"], bool)
 
 
