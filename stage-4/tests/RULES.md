@@ -1,59 +1,89 @@
-# Exposure stage 3 — rules and edge-case checklist (analyst-f)
+# Exposure stage 4 — rules and edge-case checklist (analyst-f)
 
-Derived from the written stage-3 text (stage 1 and 2 continue to apply: `stage-1/tests/RULES.md`, `stage-2/tests/RULES.md`).
-Executable form: `reference/model3.py` (`Model.handle(method,path,token,idem,body,query)`, `plan_violations`, `baseline_plan`, `find_set`, `broken`, `tops`, as_of reads),
-plus `reference/eco_versions.py` / `version_cases.py` (unchanged from stage 2). The scorer's own simulator (`world_3.py`) agrees with every reading marked [W3].
+Derived from the written stage-4 text only. Stages 1-3 continue to apply (`stage-3/tests/RULES.md` and earlier). Executable form: `reference/model4.py`
+(`Model.handle(method, path, token, idem, body, query)`, `plan_violations`, `baseline_plan`, `loss_after`; the state is an ORDERED LOG replayed per read).
+Items marked [AMB] are ambiguity choices (listed at the end); tests do not depend on them unless said.
 
-## 1. Requirements on a release (POST /releases)
-- optional `requires`: list of 0..10 entries (11 -> 422; `null`, object, string -> 422). Entry = exactly `{"package": name, "range": {"introduced": v|null, "fixed": v|null}}`; extra field (e.g. `ecosystem`) -> 422; missing `package` or `range` -> 422; range needs BOTH keys; bounds are versions of the release's ecosystem (invalid text -> 422; both bounds given: introduced strictly older than fixed in that ecosystem's order, equal-by-order spellings -> 422).
-- package: valid package name, NOT the release's own package (-> 422), at most once per release (duplicate -> 422, also if ranges differ). It may have no release yet (and may never get one).
-- the release record ALWAYS shows `requires` (`[]` when absent or empty), entries echoed exactly as given (range texts as written, null bounds kept, order kept): `{"release": {"ecosystem","package","version","day","requires": [...]}}`.
-- idempotency/replay as before; the request body incl. `requires` is part of the key fingerprint (same key + different `requires` -> 409 idempotency_key_reuse).
-- a release's `requires` never change; `already_released` still goes by the same version (a second spelling with other `requires` is still 409, requires unchanged).
-- yank record unchanged (`{ecosystem,package,version,day}`).
+## 0. Vocabulary
+- *moment* = position in the order "by `day`, then by acceptance order" of the accepted (200/201) requests. A request refused with any status changes nothing and has no moment.
+- *live view* = the whole log replayed in that order. `as_of=d` = the log up to the last moment of day d. `known=k` (>= as_of) = FIRST cut the log to the prefix of requests accepted (acceptance order) BEFORE the first accepted request with `day > k`, THEN read as_of in that prefix. `known` = highest accepted day (or the live highest) gives exactly the `as_of` view of stage 3.
+- the highest accepted day rises only with a 200/201 whose day is higher; a late scan does not lower or raise it.
 
-## 2. Holds, requires, top-level, via
-- P *requires* Q on a deployment when the release of the version the deployment runs for P (the release the running text is the same version as) lists Q. The requirement *holds* when the deployment runs Q at a version inside the requirement's range (ecosystem order). Q not run => does not hold.
-- top-level: a package the deployment runs that no OTHER package the deployment runs requires (listed requirement, whether it holds or not) [W3: `tops`].
-- `via` of an exposure = names (package names, strings) of the top-level packages from which the exposure's package can be reached following listed requirements between packages the deployment runs, the package itself included when it is top-level; sorted by name (string order), no repeats; `[]` when no top-level package reaches it (e.g. every member of a requirement cycle with no outside requirer).
-- always present on every exposure (also `[]`); shape `{"deployment_id","advisory_id","ecosystem","package","version","via":[...],"opened_day","fix_by","exploited","overdue"}`.
-- cases: single package (via = itself); chain A->B->C run: C via [A]; diamond (A->B, A->C, B->D, C->D): D via [A]; two tops sharing a library: via [api, worker] sorted; top-level that is also required by nobody but requires something not run: still top-level; a required package that is NOT run does not create a path; a requirement that does not hold (out of range) still counts as an edge; cycles: A<->B with an outside top T->A: A via [T], B via [T]; A<->B alone: via [] for both; the same name in another ecosystem is a different package (requirements stay within the ecosystem); a self-contained package listed by nothing: top-level. via changes when scans change what runs (a scan that drops the client makes the library top-level: via [library]); via is recomputed at read time from the CURRENT scan (and from the scan as of the day for as_of).
-- via and version are not frozen at opening: an exposure keeps `opened_day`/`fix_by` but shows current `version` and `via`.
+## 1. Amendments and withdrawals (`POST /advisories/{id}/amendments`, `/withdrawal`, feed)
+- roles: feed only (ops/scanner/team -> 403, no token/unknown -> 401). Unknown advisory -> 404 (path ids come BEFORE the body check). Check order as §4: token, role, path ids, body, key (Idempotency-Key 1..200 chars required, else 422), stale_time, state (409 withdrawn).
+- amendment body = exactly `day` (int >= 0) + at least one of `ranges`, `severity`; any other field (e.g. `likelihood`, `advisory_id`, `exploited_day`) -> 422; neither -> 422; `ranges` as §7 (1..10 entries, each exactly `introduced`/`fixed`, versions in the ADVISORY's ecosystem (invalid text -> 422), introduced older than fixed when both given, null allowed), `severity` int 0..100 (bool/float/str -> 422). `null` for either field -> 422.
+- withdrawal body = exactly `day`; anything else -> 422.
+- stale_time: day lower than the highest accepted day -> 409 stale_time (late-scan window is for SCANS only). A repeat of an earlier request (same key, same body) is answered before stale_time.
+- amend / withdraw / flag (`/exploited`) of a withdrawn advisory -> 409 `withdrawn` (state step, after stale_time). Withdrawing twice -> 409 withdrawn.
+- response 200 `{"advisory": {...}}` with the CURRENT `ranges` and `severity`, and ALWAYS `amended_day` (day of the LAST amendment, `null` when never amended) and `withdrawn_day` (`null` or the day). Same record fields in POST /advisories 201, GET /advisories/{id}, and every flag response. An advisory never amended shows `amended_day: null`. `published_day`, `likelihood`, `exploited_day` unchanged by amendments.
+- effects (from the moment of the request on): an amendment's `ranges` replace the covered ranges: exposures whose version is no longer inside close at that moment (they are open on earlier as_of days), deployments newly inside open exposures at that moment (`opened_day` = the amendment's day); a deployment inside both old and new ranges keeps ITS exposure (same `opened_day`). `severity` replaces the severity; it changes `fix_by` and weights of existing exposures retroactively for reads (see 2). A withdrawal closes every exposure of the advisory at its moment; afterwards the advisory exposes nothing for any later scan/release.
+- amended_day after two amendments = the later day; an amendment that changes nothing (same ranges) is still accepted and sets amended_day.
+- `GET /advisories/{id}` shows the same current record (no as_of there).
 
-## 3. Plans (rule 3 third sentence, rule 4)
-- rule 3 (+): for ONE deployment, apply all its plan upgrades together (running' = running + upgrades). For every package P that is upgraded (key moved) and every requirement listed by release(P at running'[P]): it must hold in running' (so a requirement on a package the deployment does not run is broken). For every package X that runs (after) and lists a requirement ON an upgraded package: it must hold in running'. Requirements between two non-upgraded packages are ignored even if already broken. [W3: `broken`]
-- all earlier rule-3 items remain: window, not frozen, runs the package, released, not yanked, strictly newer in the ecosystem order, at most one upgrade per (deployment, ecosystem, package), slots counted as in stage 2, version text as released.
-- the spec example: deployment runs libz, api, worker at 1.0.0 (wren); api 1.0.0/worker 1.0.0 require libz < 1.1.0; advisory covers libz < 1.1.0; api 2.0.0 requires libz >= 1.1.0; worker 2.0.0 requires libz in [1.1.0, 2.0.0); libz 1.1.0 and 2.0.0 released. slots=3: the plan must take fewer than 3 slots only if it closes the exposure: so it must be {libz 1.1.0, api 2.0.0, worker 2.0.0} (3 slots) — an empty plan or one with free slots that does not close it is a rule-4 violation; libz 2.0.0 with the clients breaks worker 2.0.0 (range excludes 2.0.0); libz 2.0.0 alone breaks api/worker 1.0.0. slots=2: no set fits => empty plan valid; slots=1, 0: empty. With slots 4 the three upgrades plus anything else valid; plan taking 3 of 4 slots is valid only if nothing else closable fits.
-- rule 4 (exact): cost(plan) < slots only if there is NO deployment d (window ok, not frozen) and set S of upgrades of d (packages not already upgraded for d in the plan) such that plan + S satisfies rule 3 for d (consistency of d's union, slots <= slots) and S closes an open exposure of d (S moves that exposure's package to a version outside every range of its advisory; exposures already closed by the plan's own upgrade do not count). Maximality is over SETS, not single upgrades; sets may include non-closing "mending" upgrades (the clients). Cost is counted with stage-2 slot sharing (a set whose upgrades join already-planned (package,version) slots may fit when the plan is full).
-- a plan taking exactly `slots` slots is never a rule-4 violation; 0 slots -> empty plan.
-- starting policy (stage 3, `Model.baseline_plan`): ranked list as §14 (weight on the plan day desc, deployment_id, advisory_id; only exposures on windowed, unfrozen deployments); WALK: for each exposure on the list, if the plan has no upgrade for (deployment,package) yet, add one to the OLDEST version that closes it and that rule 3 allows to be added (consistency + slots); skip it if none. If a walk added anything, walk again (new pass). When a walk adds nothing: take the first exposure on the list that some set of its deployment's upgrades (allowed together) would close; add such a set with the FEWEST upgrades; walk again. Stop when there is none.
-- unchanged: one plan per day (already_planned), stale_time, a plan changes nothing a deployment runs, idempotency of /plans.
+## 2. fix_by with severity "on the day read"
+- `fix_by = opened_day + {7: severity>=90, 30: 70..89, 90: 40..69, 180: <40}` using the advisory's severity AT THE END of the day read (live: now; as_of=d: the last amendment with day <= d, in the known-prefix). So the same exposure can show different `fix_by`/`overdue`/weights on different as_of reads, and an amendment moves `fix_by` of exposures already open (both ways: lower severity -> later fix_by -> may stop being overdue).
+- `overdue` = day read > fix_by (live day read = highest accepted day) and not accepted that day. weight = criticality-that-day x severity-that-day x (10 if exploited_day <= day read) x (5 if overdue); 0 while accepted.
+- boundary severities 39/40, 69/70, 89/90 and exactly fix_by day (not overdue on day == fix_by).
 
-## 4. Reading the past (`as_of`)
-- applies to GET /exposures, GET /summary (ops), GET /deployments/{id} (team own / ops). Value: decimal integer 0..highest accepted day. `-1`, `abc`, `1.5`, empty, `1e1`, a day above the highest accepted day -> 422 validation_failed. (A day equal to the highest accepted day is valid and equals the live view except the live `day`.) After the highest day rises, a formerly refused as_of becomes valid; a refusal never raised the day.
-- order of query checks for /exposures: `limit` and `after` first (422), then `as_of` (422); e.g. `limit=0&as_of=999` -> 422 either way; `after=bad&as_of=0` -> 422. A valid as_of with an unknown `deployment_id` is still 404; other parameters (`deployment_id`, `ecosystem`, `limit`, `after`) apply to the past view exactly as to the live one (pagination, has_more, team filter).
-- the past view = state at the END of day as_of: after every request whose `day` <= as_of that returned 200/201, nothing later. Several requests on one day all count (scan day 5 then another scan day 5: the second wins); days with no request show the previous day's end state; day 0 shows the state after day-0 requests; refused requests never count.
-- exposures: those open at the end of that day; `version` and `via` as of then (the scan before/at that day and the releases/requirements then); `opened_day`, `fix_by` as opened; `exploited` = advisory `exploited_day` <= as_of; `overdue` = as_of > fix_by; exposures that opened later are absent; exposures closed later are present; an exposure that closed and reopened shows only the instance open at that time. Ordering/limit as usual.
-- summary: `day` = as_of; counts and `risk` computed from those exposures with weights on that day (criticality the deployment had on that day, x10 if exploited_day <= as_of, x5 if as_of > fix_by); `summary?as_of=<highest>` equals the live summary.
-- deployments: criticality and windows as of that day (changes up to then), `packages` and `last_scan_day` from the latest scan with day <= as_of (the scan's own day; null and `[]` when none), `team_id`, id unchanged. as_of for another team's deployment -> 404 (path check first); unknown id 404 before as_of 422; `as_of` on a deployment never changes anything.
-- freezes/yanks/tokens do not appear in these reads; plans do not change what runs (only scans do).
-- as_of reads cost at 180 days of history, 300 deployments, 180k exposures: each <= 1 s (limit=500 pages) — also the first as_of read after a restart.
-- interplay with stale_time: as_of is a read; it does not move the day. After a stale refusal the highest day is unchanged and an as_of above it stays 422.
+## 3. Exploits found late (`POST /advisories/{id}/exploited`)
+- body `day` (+ optional `since`): `since` int 0..day (negative, > day, bool, float, str, null -> 422). Order: 422 body, key, stale_time, state: 409 withdrawn [AMB order], 409 already_exploited, 409 `before_publication` when `since < published_day`.
+- `exploited_day` = `since` when given else `day`. `since == published_day` is allowed; `since == day` allowed.
+- effect on reads: exploited true and weight x10 from `since` on in every as_of read with as_of >= since AND in which the flag request is part of the view (as_of >= flag day for the plain view; with `known`: only when known >= flag day, i.e. the flag was accepted before the cut). So as_of=since..day-1 shows exploited (retroactive) without `known`, but `known=day-1` (flag accepted after a request of day `day`... see 6) hides it. A refused flag (409) changes nothing.
 
-## 5. Import of a stage-2 export
-- POST /_test/import accepts a document exported by the FINAL stage-2 service: its releases require nothing (`requires: []` on every release read after import), ecosystems kept, quarter continues; completed responses repeated EXACTLY as completed (stage-2 shaped: release responses WITHOUT `requires`, exposures without `via` are only in the document, never in replies).
-- history before the export is not available: after such an import `as_of` below the highest `day` the document records -> 422; at or above it OK (as_of == recorded highest day gives the imported state; later days work as they happen).
-- tampered stage-2 document (missing top-level key, wrong-typed value, scalar replaced by object, junk appended to a list, truncated, reset-shaped body, `{}`, a stage-1 document is accepted only if the stage-2 rules say so — not tested) -> 422 and nothing changes; stage-3 export round-trips including history (as_of reads of past days identical after export/reset/import); kill -9 after import keeps everything incl. as_of lower bound.
-- imports of stage-1 exports (stage 2 feature) must keep working.
+## 4. Moments, ordering, exposures over time
+- same-day requests are ordered by ACCEPTANCE order (must survive kill -9 / export-import: replay after restart gives the identical view). A scan day 5 accepted after an advisory day 5 acts after it; a scan day 5 accepted after another scan day 5 of the same deployment wins.
+- running at a moment = the last scan of the deployment up to that moment in this order (full replacement of the package list). `opened_day` = the DAY of the first moment of the run; a run ends at the moment rule 2 stops holding; holding again later = NEW exposure (new `opened_day`, new fix_by).
+- an exposure of deployment d to advisory a runs while d runs a version inside a's current ranges and a is published and not withdrawn (publication = the advisory request's moment: an advisory published day 5 and a scan day 3 accepted later: exposure opens day 5).
+- requirement edges, `via`, `version` and top-level are those of the packages run at the day read (stage 3), also in as_of/known views.
+- criticality/windows changes (`/changes`, day >= highest) are in the order too (stage 3).
+- `GET /exposures` open exposures = those holding at the end of the order of the view; `limit`/`after`/`ecosystem`/`deployment_id` as before.
 
-## 6. Id pattern clean-up in bodies
-- a `deployment_id` in a body (POST /freezes) that does not match `^[A-Za-z0-9_.:-]{1,64}$` (space, `/`, 65 chars, empty, non-string) -> 422 validation_failed; a well-formed unknown id -> 404 not_found (state step: after body, key, stale). Same for `team_id` of POST /tokens (malformed 422, unknown well-formed 404).
+## 5. Late scans
+- scan day d, highest accepted H: `d >= H - 14` accepted (200), `d < H - 14` -> 409 stale_time (H-14 accepted, H-15 refused). Refused scan changes nothing. All other requests: `day < H` -> 409 (stage 1). Check order unchanged: token, role, path (404 unknown deployment), body (422), key repeat, stale_time, state (409 unknown_release).
+- a late scan (day < the deployment's latest scan day) changes what runs ONLY between its moment and the next later scan of that deployment: live `packages` and live exposures are unchanged by it; reads at as_of in [d, nextscan day) show it. A late scan with a day EQUAL to the deployment's latest scan day is later in the order => it replaces what runs.
+- a late scan does not raise the highest day; `summary.day` live = highest accepted day.
+- `last_scan_day` = highest `day` among the deployment's scans (live, and for `GET /deployments/{id}?as_of=d`: among scans with day <= d), `packages` = the last scan in order. A late scan older than the latest does not change last_scan_day.
+- a late scan for an unknown deployment -> 404; a late scan listing a release that does not exist -> 409 unknown_release (judged at acceptance) [AMB: a release accepted LATER in order, e.g. release day 10 named by a scan day 8: allowed, effect none until the release exists].
+- a late scan re-opens/closes exposures retroactively: an exposure opened by the late scan has `opened_day` = scan day (below the highest day), and may be `overdue` at once on the live read; as_of reads before the late scan was accepted do not exist as separate views — as_of always means "as known now" (no `known`).
+- scan replay is idempotent as before (same key+body returns the first response even when now stale).
 
-## 7. Carried forward (re-verify)
-stage-1/2 rules: check order, roles, stale_time, idempotent replays incl. refusals after restart, ecosystems, slots sharing, yanks, freezes, dashboard (GET /dashboard unchanged, uses GET /summary and GET /exposures?limit=50&ecosystem=: must still work with `via` present), persistence (kill -9), concurrency, 1 s limits at full volume incl. one hot package, deep dependency chains (30 packages per deployment x 100 versions per package) and as_of at 180 days.
+## 6. `known`
+- only on GET /exposures and GET /summary, only with `as_of`: `known` without `as_of` -> 422; non-integer / negative / `known < as_of` / `known > highest accepted day` -> 422 (checked AFTER `as_of`, so `as_of=bad&known=1` is 422 either way). After `limit`/`after` as in stage 3. After an import of a stage-3 export: `known` and `as_of` >= the highest day the document records, else 422.
+- semantics: replay only the requests accepted before the FIRST accepted request whose day > known, then read as_of. Consequences to test: (a) a late scan (low day) accepted after a request with day > known is invisible to every `known` below that day and visible when known >= that request's day [for known >= highest it equals the live as_of view]; (b) an amendment/flag/acceptance accepted at day > known is invisible; (c) requests on day <= known accepted BEFORE the cut are all visible, same-day requests accepted after the cut request are not (cut is by acceptance order, not by day: a day-6 request accepted after a day-9 request is excluded for known=7..8).
+- `known == as_of == highest` equals the plain live view; `known == highest` with an earlier as_of equals `as_of` only. Summaries under `known` use the same prefix; `summary.day` = as_of.
+- refused requests are never part of any view.
+
+## 7. Acceptances (`POST /acceptances`, team own / ops)
+- body exactly `deployment_id`, `advisory_id`, `until`, `day` (ids `^[A-Za-z0-9_.:-]{1,64}$` else 422; `until` int >= `day` else 422; day int >= 0); extra field 422; Idempotency-Key required (missing/invalid -> 422). Roles: feed/scanner -> 403; team: own deployments only.
+- order: token, role, body (ids/shape 422), key repeat, stale_time (day < highest -> 409), state: unknown deployment, or another team's to a team -> 404 not_found; then no OPEN exposure of that deployment to that advisory NOW (also unknown advisory, withdrawn advisory, already closed exposure) -> 409 `not_exposed`.
+- 201 `{"acceptance": {"deployment_id","advisory_id","from": day,"until"}}` (`from` = the request's `day`).
+- an exposure is accepted on day D when SOME acceptance of its deployment and advisory (the pair, not one exposure instance: a re-opened exposure of the pair is accepted too) has from <= D <= until. `accepted_until` = highest `until` among those covering D, else `null`; present on EVERY exposure record (live, as_of, known, team views).
+- accepted on D: `overdue` false, weight 0 (even if the advisory is exploited: `exploited` stays true, x10 irrelevant); the exposure stays open: counts in `open_exposures` and `exploited_open`, not in `overdue`, adds 0 to `risk`. Dashboard state: `exploited` if exploited, else `open` (never `overdue`).
+- the day read D: live = highest accepted day (an acceptance with from=day>highest cannot exist: day >= highest); as_of=d: acceptances in the view with from <= d <= until; with `known`: only acceptances accepted before the cut. Several acceptances: the longest `until` covering D is shown; a second acceptance with a SHORTER until does not shorten.
+- plans: exposures accepted on the PLAN's day are off the list; a plan taking fewer than `slots` slots is NOT a rule-4 violation when the only closable exposures are accepted that day (also for closing SETS: an exposure accepted on the plan day is not "an open exposure" for rule 4); non-accepted exposures still obey rule 4; an upgrade may still be on the plan for a non-accepted exposure; the baseline policy walks only non-accepted exposures. An acceptance that covers the plan day only from a later `from` does not count.
+- an acceptance does not change what is `open`, `via`, versions or the order of exposures.
+
+## 8. Failed upgrades
+- a plan changes nothing (stage 1 rule 1). The scanner reports changes only: a deployment that did not carry out an upgrade simply keeps its exposure, its `opened_day` and `fix_by`; the next plan may offer the same upgrade again. Nothing to implement; tests: plan twice on consecutive days without scanning: same exposures still open; second plan lists them again.
+
+## 9. Import of a stage-3 export (`POST /_test/import`)
+- the document of the FINAL stage-3 service (also one taken after kill -9 and one with 180 days of history) is accepted: 204; advisories read `amended_day: null`, `withdrawn_day: null`; no acceptances; every exposure has `accepted_until: null`; the quarter continues (highest day, plans, scans, tokens, freezes, yanks, idempotency table: completed responses repeated EXACTLY as completed, byte for byte, including old advisory records without the new fields as the stage-3 service wrote them).
+- after such an import: a scan with day < the highest day the document records -> 409 stale_time (no 14-day window below it); a scan >= that day and >= highest-14 works; `known` and `as_of` below that day -> 422 (stage 3 rule kept for as_of).
+- history before the import is not available; later amendments/late scans work and are readable through as_of/known from the recorded day on.
+- tampered stage-3 document (junk, truncation, wrong types, `{}`, reset-shaped body, missing key) -> 422 and nothing changes; stage-1/stage-2 exports are still accepted (older rules).
+- the stage-4 service's OWN export holds the full log (ordered, with acceptance order, acceptances, amendments, withdrawals); import of it restores every as_of/known view byte-identically, and replays old responses exactly.
+
+## 10. Carried forward (only what interacts)
+- stage 1 check order, roles, stale_time, idempotent replays incl. refusals after restart, kill -9 durability (the ORDER of same-day requests too), export/import, limits (50 in flight, 1 s, 180 days, 300 deployments x 30 packages, 3000 releases, 600 advisories).
+- stage 2: ecosystems, slots sharing, yanks (a yanked release is no upgrade target), freezes, dashboard `data-testid`s unchanged (`GET /dashboard`, no token).
+- stage 3: `requires`/`via`/rule 3-4 (the plan's exact rule 4 over sets, now with accepted exposures excluded), `as_of` on exposures/summary/deployments with the late-scan order, id patterns in bodies.
+- reads cost: as_of and known at 180 days of history, 300 deployments, up to 180k exposures, `limit=500` pages, 50 simultaneous reads: each <= 1 s (also the first read after restart).
 
 ## Ambiguities (choices made)
-- C1 edges for `via`/top-level are LISTED requirements between run packages, holding or not [W3].
-- C2 rule 4 set search = exact mending search of the scorer (`closing` in world_3): each package at most once, solutions among the mending choices. Ties between equally small sets are not specified: tests accept any valid set.
-- C3 as_of with `limit`/`after`: 422 order limit, after, then as_of; deployment_id 404 vs as_of 422: not tested together.
-- C4 a team calling GET /exposures?as_of=... is allowed (same rule as live); GET /summary stays ops-only.
+- A1 same-day order of a late scan vs other requests = acceptance order (spec: "same day by the order the service accepted them").
+- A2 409 order among state errors of `/exploited`: withdrawn, already_exploited, before_publication.
+- A3 acceptance for a withdrawn advisory: `not_exposed` (it exposes nothing).
+- A4 `known` equal to as_of equal to a day below the first request is fine when >= as_of and <= highest.
+- A5 `known` on GET /deployments/{id}: not defined by the spec; not tested.
+- A6 a late scan naming a release that exists only from a later moment: accepted; reads at earlier days show the version (releases are immutable records).
+- A7 `accepted_until` on summary: n/a. `GET /advisories/{id}` has no as_of.
