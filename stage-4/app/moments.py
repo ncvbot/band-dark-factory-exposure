@@ -39,9 +39,8 @@ def included_scans(dep, before=None):
     return out
 
 
-def derive_intervals(state, dep, before=None):
-    """(closed, open): the runs of exposure of `dep`, from its scans and the advisories' states.
-    closed is a list of (advisory, first day, day it ended); open maps advisory id to first day."""
+def _timelines(dep, before):
+    """package -> [(key, entry or None)]: when what the deployment runs of the package changed."""
     timelines = {}
     last = {}
     for key, packages in included_scans(dep, before):
@@ -52,40 +51,117 @@ def derive_intervals(state, dep, before=None):
             if pk not in packages:
                 timelines[pk].append((key, None))
         last = packages
+    return timelines
+
+
+def _split(state, pk):
+    """The advisories of a package that never changed since they were published, with the moment
+    they were ((key, advisory) in order, the keys), and the others."""
+    found = state.split.get(pk)
+    if found is None:
+        plain, others = [], []
+        for adv in state.all_advisories.get(pk, ()):
+            if len(adv.states) == 1:
+                day, seq, _, _, withdrawn = adv.states[0]
+                if not withdrawn:
+                    plain.append((event_key(day, seq), adv))
+            elif adv.states:
+                others.append(adv)
+        plain.sort(key=lambda item: item[0])
+        found = state.split[pk] = (plain, [k for k, _ in plain], others)
+    return found
+
+
+def _holders(state, pk, version, plain):
+    """((advisory number, moment it was published) of the unchanged advisories that contain `version`."""
+    found = state.holders.get((pk, version))
+    if found is None:
+        found = state.holders[(pk, version)] = tuple(
+            (adv.number, key) for key, adv in plain
+            if any(r.contains(version) for r in adv.states[0][2]))
+    return found
+
+
+def derive_intervals(state, dep, before=None):
+    """(closed, open): the runs of exposure of `dep`, from its scans and the advisories' states.
+    closed is a list of (advisory, first day, day it ended); open maps advisory id to first day."""
+    timelines = _timelines(dep, before)
     closed = []
     opened = {}
     for pk, timeline in timelines.items():
-        for adv in state.all_advisories.get(pk, ()):
-            states = [(event_key(d, s), rng, sev, w)
-                      for d, s, rng, sev, w in adv.states if before is None or s < before]
-            if not states:
-                continue
-            i = j = 0
-            entry = current = None
-            start = None
-            while i < len(timeline) or j < len(states):
-                k1 = timeline[i][0] if i < len(timeline) else INF
-                k2 = states[j][0] if j < len(states) else INF
-                key = min(k1, k2)
-                if k1 == key:
-                    entry = timeline[i][1]
-                    i += 1
-                if k2 == key:
-                    current = states[j]
-                    j += 1
-                holds = (entry is not None and current is not None and not current[3]
-                         and any(r.contains(entry[0]) for r in current[1]))
-                if holds and start is None:
-                    start = key
-                elif not holds and start is not None:
-                    closed.append((adv, start >> SEQ_BITS, key >> SEQ_BITS))
-                    start = None
-            if start is not None:
-                day = start >> SEQ_BITS
-                if dep.imported and start & SEQ_MASK == 0 and adv.advisory_id in dep.base_open:
-                    day = dep.base_open[adv.advisory_id]
-                opened[adv.advisory_id] = day
+        if before is not None:
+            for adv in state.all_advisories.get(pk, ()):
+                _merge(dep, adv, timeline, before, closed, opened)
+            continue
+        plain, keys, others = _split(state, pk)
+        first = timeline[0][0]
+        # Advisories published before the package first ran: what holds changes only when what
+        # the deployment runs of the package does, so compare the sets of those that hold.
+        ready = bisect_right(keys, first)
+        held = frozenset()
+        started = {}
+        by_version = {}
+        for key, entry in timeline:
+            if entry is None:
+                now = frozenset()
+            else:
+                now = by_version.get(entry[0])
+                if now is None:
+                    now = by_version[entry[0]] = frozenset(
+                        number for number, published in _holders(state, pk, entry[0], plain)
+                        if published <= first)
+            if now is not held:
+                for number in held - now:
+                    closed.append((state.adv_list[number], started.pop(number) >> SEQ_BITS,
+                                   key >> SEQ_BITS))
+                for number in now - held:
+                    started[number] = key
+                held = now
+        for number, start in started.items():
+            _open_run(dep, state.adv_list[number], start, opened)
+        for _, adv in plain[ready:]:
+            _merge(dep, adv, timeline, None, closed, opened)
+        for adv in others:
+            _merge(dep, adv, timeline, None, closed, opened)
     return closed, opened
+
+
+def _open_run(dep, adv, start, opened):
+    day = start >> SEQ_BITS
+    if dep.imported and start & SEQ_MASK == 0 and adv.advisory_id in dep.base_open:
+        day = dep.base_open[adv.advisory_id]
+    opened[adv.advisory_id] = day
+
+
+def _merge(dep, adv, timeline, before, closed, opened):
+    """The runs of one advisory on one package's timeline, merging the moments the deployment's
+    version changed with the moments the advisory's state did."""
+    states = [(event_key(d, s), rng, sev, w)
+              for d, s, rng, sev, w in adv.states if before is None or s < before]
+    if not states:
+        return
+    i = j = 0
+    entry = current = None
+    start = None
+    while i < len(timeline) or j < len(states):
+        k1 = timeline[i][0] if i < len(timeline) else INF
+        k2 = states[j][0] if j < len(states) else INF
+        key = min(k1, k2)
+        if k1 == key:
+            entry = timeline[i][1]
+            i += 1
+        if k2 == key:
+            current = states[j]
+            j += 1
+        holds = (entry is not None and current is not None and not current[3]
+                 and any(r.contains(entry[0]) for r in current[1]))
+        if holds and start is None:
+            start = key
+        elif not holds and start is not None:
+            closed.append((adv, start >> SEQ_BITS, key >> SEQ_BITS))
+            start = None
+    if start is not None:
+        _open_run(dep, adv, start, opened)
 
 
 # -- reading one deployment at the end of a day ------------------------------------------------

@@ -74,7 +74,7 @@ def export(req, app):
     was_enabled = gc.isenabled()
     gc.disable()                    # the document is built from long-lived records: nothing to collect
     try:
-        return Response(200, app.export_text())
+        return Response(200, raw=app.export_bytes())
     finally:
         if was_enabled:
             gc.enable()

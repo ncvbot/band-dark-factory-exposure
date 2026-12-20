@@ -130,7 +130,12 @@ class Handler(BaseHTTPRequestHandler):
         head.append("Content-Length: %d" % len(data))
         if self.close_connection:
             head.append("Connection: close")
-        self.wfile.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + data)
+        head_bytes = ("\r\n".join(head) + "\r\n\r\n").encode("latin-1")
+        if len(data) > 1 << 20:
+            self.wfile.write(head_bytes)        # a large body is not copied just to join the head to it
+            self.wfile.write(data)
+        else:
+            self.wfile.write(head_bytes + data)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _handle
 

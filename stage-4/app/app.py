@@ -65,11 +65,12 @@ class App:
         self.journal.replace_records(records)
         self.state = scratch
 
-    def export_text(self) -> str:
+    def export_bytes(self) -> bytes:
         """The journal as a document: the records and a digest of them."""
-        body = b"[" + b",".join(self.journal.lines()) + b"]"
-        return ('{"format":"exposure-log","version":5,"digest":"%s","records":%s}'
-                % (hashlib.sha256(body).hexdigest(), body.decode("utf-8")))
+        body = self.journal.records_text()
+        return b"".join((b'{"format":"exposure-log","version":5,"digest":"',
+                         hashlib.sha256(body).hexdigest().encode("ascii"), b'","records":',
+                         body, b"}"))
 
     def replace_all(self, ev: dict):
         """Reset or import: the journal becomes this one event."""

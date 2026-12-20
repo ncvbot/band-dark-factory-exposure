@@ -117,3 +117,10 @@ class Journal:
             return []
         with open(self.path, "rb") as handle:
             return [line.rstrip(b"\n") for line in handle]
+
+    def records_text(self) -> bytes:
+        """The records as a JSON list, made without taking the lines apart (call with the lock held)."""
+        if not os.path.exists(self.path):
+            return b"[]"
+        with open(self.path, "rb") as handle:
+            return b"[" + handle.read().rstrip(b"\n").replace(b"\n", b",") + b"]"

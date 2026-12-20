@@ -89,6 +89,8 @@ class State:
         self.replaying = False      # journal replay: scans only go into the orders, see finish_replay
         self.unsettled = set()      # deployments whose runs the replay has not worked out yet
         self.derived = {}           # runs worked out for cut views (see moments.py)
+        self.split = {}             # package -> its advisories sorted by whether they ever changed (moments.py)
+        self.holders = {}           # (package, version key) -> unchanged advisories that contain it
         self.summaries = {}         # (day, cut) -> summary
 
     # -- reads ------------------------------------------------------------------------
@@ -194,6 +196,8 @@ class State:
         self.all_advisories.setdefault(pk, []).append(adv)
         self.advisories_by_package.setdefault(pk, []).append(adv)
         self.option_cache.pop(pk, None)
+        self.split.pop(pk, None)
+        self.holders.clear()
         for key, dep_ids in self.running.get(pk, {}).items():
             if adv.contains(key):
                 for dep_id in dep_ids:
@@ -223,6 +227,8 @@ class State:
         adv.amended_day = ev["day"]
         adv.states.append((ev["day"], seq, adv.ranges, adv.severity, False))
         self.option_cache.pop(adv.pk, None)
+        self.split.pop(adv.pk, None)
+        self.holders.clear()
         day = ev["day"]
         held = self.index.by_advisory.get(adv.advisory_id, {})
         for dep_id in [d for d, ex in held.items() if not adv.contains(self.deployments[d].packages[adv.pk][0])]:
@@ -241,6 +247,8 @@ class State:
             self._close(ex, ev["day"])
         self.advisories_by_package[adv.pk].remove(adv)
         self.option_cache.pop(adv.pk, None)
+        self.split.pop(adv.pk, None)
+        self.holders.clear()
 
     def _ev_exploited(self, ev, seq, late):
         adv = self.advisories[ev["advisory_id"]]
