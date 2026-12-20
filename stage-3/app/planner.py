@@ -21,6 +21,7 @@ cheaper and units are re-formed), and the served deployments get new bundles tha
 they now run. When no unit with a gain is left but slots remain, rule 4 forces the best of what
 is left, losers included, while anything fits.
 """
+import gc
 import heapq
 import os
 import sys
@@ -247,8 +248,22 @@ class Plan:
 
 
 def plan_upgrades(state, day: int, slots: int):
+    """The plan's upgrades.  Cyclic collection is paused while it runs: a full collection of a large live heap
+    takes a few hundred milliseconds, as much as the whole time budget of a plan (the planner is called with the
+    state locked, so nothing else runs meanwhile)."""
     if slots <= 0:
         return []
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        return _plan_upgrades(state, day, slots)
+    finally:
+        if was_enabled:
+            gc.freeze()             # what the plan left alive (its caches) is not scanned by the next collection
+            gc.enable()
+
+
+def _plan_upgrades(state, day: int, slots: int):
     started = time.monotonic()
     contexts = _contexts(state, day, Budget())
     extras = _shared_targets(contexts, started)
