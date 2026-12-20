@@ -43,6 +43,10 @@ class Model(m3.Model):
         self.base = {d["deployment_id"]: (d["criticality"], list(d["windows"])) for d in b["deployments"]}
         self.floor = 0                  # imported documents: no history below, scans below are stale
         self._vc = {}
+        self._live = None
+        self._last = None
+        self._live_log = 0
+        self._scan_last = {}
         self._refresh()
 
     # ------------------------------------------------------------ routing
@@ -140,9 +144,31 @@ class Model(m3.Model):
         elif k == "acceptance":
             v.acc.append((e["did"], e["aid"], e["day"], e["until"]))
 
-    def _refresh(self):
-        """live state = replay of the whole log; the stage-3 helpers read self.deployments / advisories / exposures"""
-        v = self.view(self.highest)
+    def _refresh(self, ev_=None):
+        """live state = replay of the whole log; the stage-3 helpers read self.deployments / advisories / exposures.
+        An event that lands at the end of the order (the usual case) is applied to the live view directly; a late scan
+        (lower day than something already applied) rebuilds it by replay."""
+        v = getattr(self, "_live", None)
+        if ev_ is not None and v is not None and getattr(self, "_last", None) is not None and self._live_log == len(self.log) - 1:
+            k = ev_["kind"]
+            if k == "other":
+                pass
+            elif k == "exploited":
+                if ev_["aid"] in v.advs:
+                    v.advs[ev_["aid"]]["exploited_day"] = ev_["exploited_day"]
+            elif (ev_["day"], ev_["seq"]) > self._last:
+                self._apply(v, ev_)
+                self._last = (ev_["day"], ev_["seq"])
+            else:
+                v = None
+            if v is not None:
+                v.day = self.highest
+        else:
+            v = None
+        if v is None:
+            v = self.view(self.highest)
+            v = self._rebuild_live()
+        self._live_log = len(self.log)
         for did, d in v.deps.items():
             live = self.deployments[did]
             live["packages"] = dict(d["packages"])
@@ -152,6 +178,29 @@ class Model(m3.Model):
         self.advisories = v.advs
         self.exposures = {k: dict(e) for k, e in v.exposures.items()}
         self._live = v
+        if os.environ.get("MODEL4_CHECK"):
+            self._vc.clear()
+            w = self.view(self.highest)
+            assert {k: (d["packages"], d["criticality"], d["windows"], d["last_scan_day"]) for k, d in w.deps.items()} == \
+                {k: (d["packages"], d["criticality"], d["windows"], d["last_scan_day"]) for k, d in v.deps.items()}, "live deployments differ from replay"
+            assert w.advs == v.advs, "live advisories differ from replay"
+            assert w.exposures == v.exposures and w.acc == v.acc, "live exposures differ from replay"
+
+    def _rebuild_live(self):
+        v = View()
+        v.day = self.highest
+        for did, (c, w) in self.base.items():
+            v.deps[did] = {"deployment_id": did, "team_id": self.deployments[did]["team_id"], "criticality": c, "windows": list(w),
+                           "packages": {}, "last_scan_day": None}
+        evs = [e for e in self.log if e["kind"] not in ("other", "exploited")]
+        evs.sort(key=lambda e: (e["day"], e["seq"]))
+        for e in evs:
+            self._apply(v, e)
+        self._last = (evs[-1]["day"], evs[-1]["seq"]) if evs else (-1, -1)
+        for e in self.log:
+            if e["kind"] == "exploited" and e["aid"] in v.advs:
+                v.advs[e["aid"]]["exploited_day"] = e["exploited_day"]
+        return v
 
     def accepted_until(self, v, key, day):
         ends = [u for did, aid, f, u in v.acc if (did, aid) == key and f <= day <= u]
@@ -205,9 +254,13 @@ class Model(m3.Model):
         self._pending = None
         ev_.update(seq=len(self.log), day=body["day"])
         self.log.append(ev_)
+        if ev_["kind"] == "scan":
+            prev = self._scan_last.get(ev_["did"])
+            if prev is None or (ev_["day"], ev_["seq"]) > prev:
+                self._scan_last[ev_["did"]] = (ev_["day"], ev_["seq"])
         if body["day"] > self.highest:
             self.highest = body["day"]
-        self._refresh()
+        self._refresh(ev_)
         return self._store(ck, idem, fp, st, rb)
 
     _pending = None
@@ -309,11 +362,11 @@ class Model(m3.Model):
         pk = {(p.get("ecosystem", "plain"), p["package"]): p["version"] for p in b["packages"]}
         self._pending = {"kind": "scan", "did": did, "packages": pk}
         # the answer shows the deployment as the live state will be after this scan (late scans do not change it)
-        later = [e for e in self.log if e["kind"] == "scan" and e["did"] == did and (e["day"], e["seq"]) > (b["day"], len(self.log))]
+        prev = self._scan_last.get(did)
         d = copy.deepcopy(self.deployments[did])
-        if not later:
+        if prev is None or prev[0] <= b["day"]:
             d["packages"] = pk
-        d["last_scan_day"] = max([b["day"]] + [e["day"] for e in self.log if e["kind"] == "scan" and e["did"] == did])
+        d["last_scan_day"] = max(b["day"], prev[0] if prev else b["day"])
         return 200, {"deployment": self._dep_out(d)}
 
     def _do_change(self, b, pv, caller):
