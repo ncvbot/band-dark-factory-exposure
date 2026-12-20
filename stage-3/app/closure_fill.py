@@ -75,11 +75,14 @@ def _group(dep_id, pk, key):
 
 def _store(state):
     """Cache that outlives a plan: proofs and templates stay true until a release or a yank changes the world."""
-    stamp = (id(state.releases), id(state.release_order), len(state.yanks),
-             sum(len(r) for r in state.releases.values()))
+    # The tables themselves are kept in the stamp (compared with `is`), not their ids: a reset or an import builds
+    # new tables, and a freed table's id can be handed to the next one.
+    count = (len(state.yanks), sum(len(r) for r in state.releases.values()))
     store = state.__dict__.get("_exact_store")
-    if store is None or store["stamp"] != stamp:
-        store = state.__dict__["_exact_store"] = {"stamp": stamp, "dead": set(), "unproven": {}, "templates": {}}
+    if (store is None or store["tables"][0] is not state.releases or store["tables"][1] is not state.release_order
+            or store["stamp"] != count):
+        store = state.__dict__["_exact_store"] = {"tables": (state.releases, state.release_order), "stamp": count,
+                                                  "dead": set(), "unproven": {}, "templates": {}}
     return store
 
 
