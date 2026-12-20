@@ -74,7 +74,8 @@ class State:
         self.index = ExposureIndex()
         self.plans = {}             # day -> plan dict
         self.day = 0
-        self.floor = 0              # oldest day that can be read or scanned (an imported document's day)
+        self.floor = 0              # oldest day that can be read (as_of): what an imported document still holds
+        self.base_day = 0           # the day an imported document ended: no scan before it, no `known` below it
         self.seq = 0                # acceptance number of the latest accepted request
         self.rise_days = []         # each time the highest day rose: the new highest ...
         self.rise_seqs = []         # ... and the acceptance number of the request that raised it
@@ -85,6 +86,8 @@ class State:
         self.idem = {}              # (scope, key) -> [fingerprint, status, body text]
         self.option_cache = {}      # package -> planner.PackageData (dropped when it goes stale)
         self.entries = {}           # (package, version text) -> shared (version key, text)
+        self.replaying = False      # journal replay: scans only go into the orders, see finish_replay
+        self.unsettled = set()      # deployments whose runs the replay has not worked out yet
         self.derived = {}           # runs worked out for cut views (see moments.py)
         self.summaries = {}         # (day, cut) -> summary
 
@@ -205,7 +208,7 @@ class State:
 
     def _close(self, ex, day):
         """The exposure stops holding at a moment of `day`: its run is kept."""
-        dep = ex.deployment
+        dep = ex.deployment            # runs are appended as they end, so iv_end never decreases
         dep.iv_adv.append(ex.advisory.number)
         dep.iv_start.append(ex.opened_day)
         dep.iv_end.append(day)
@@ -267,6 +270,13 @@ class State:
             sets.append((eco, name))
             sets.append(self.entry((eco, name), text))
         dels = tuple((eco, name) for eco, name in ev["del"])
+        if self.replaying:
+            dep.add_scan(ev["day"], seq, tuple(sets), dels, True)
+            self.unsettled.add(dep.deployment_id)
+            if late:
+                dep.late_seqs.append(seq)
+                self.last_late_seq = seq
+            return
         pos, after = dep.add_scan(ev["day"], seq, tuple(sets), dels)
         if not late:
             if sets or dels:
@@ -353,6 +363,17 @@ class State:
                 if adv.contains(key) and adv.advisory_id not in self.index.of_deployment(dep_id):
                     self._open(dep, adv, day)
 
+    def finish_replay(self):
+        """Replaying has put every scan into its deployment's order without opening or closing
+        anything; work out what each deployment runs, its runs and its open exposures now, once,
+        from the scans and the advisories as they ended up."""
+        self.replaying = False
+        unsettled, self.unsettled = self.unsettled, set()
+        for dep_id in sorted(unsettled):
+            dep = self.deployments[dep_id]
+            dep.tail = None
+            self.refresh_deployment(dep)
+
     def refresh_deployment(self, dep: Deployment):
         """A scan went into the middle of the deployment's order: what it runs now, its runs
         and its open exposures are worked out again from its scans."""
@@ -361,7 +382,7 @@ class State:
         closed, opened = moments.derive_intervals(self, dep, None)
         from array import array
         dep.iv_adv, dep.iv_start, dep.iv_end = array("I"), array("q"), array("q")
-        for adv, start, end in closed:
+        for adv, start, end in sorted(closed, key=lambda run: run[2]):
             dep.iv_adv.append(adv.number)
             dep.iv_start.append(start)
             dep.iv_end.append(end)

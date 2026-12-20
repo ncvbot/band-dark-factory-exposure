@@ -201,6 +201,19 @@ def page(state, day, before, team_id, deployment_id, after, limit, ecosystem=Non
     return out
 
 
+def _advisory_facts(state, day, before):
+    """advisory number -> (severity at the end of `day`, exploited by then, fix-by days)."""
+    facts = {}
+    for adv in state.adv_list:
+        current = adv.state_at(day, before)
+        if current is None:
+            continue
+        exploited = (adv.exploited_day is not None and adv.exploited_day <= day
+                     and (before is None or adv.exploit_seq < before))
+        facts[adv.number] = (current[1], exploited, fix_by_offset(current[1]))
+    return facts
+
+
 def summary(state, day, before=None) -> dict:
     """The summary of the view (cached; `before` is dropped when the view is the plain one)."""
     if before is not None and not state.cut_matters(before):
@@ -210,15 +223,43 @@ def summary(state, day, before=None) -> dict:
     if found is not None:
         return found
     total = overdue = exploited = risk = 0
+    facts = _advisory_facts(state, day, before)
+    check_acceptance = bool(state.acceptances)
+    adv_list = state.adv_list
     for dep_id in state.deployment_ids:
         dep = state.deployments[dep_id]
-        if not dep.iv_adv and dep_id not in state.index.by_deployment and not dep.late_seqs:
+        crit = None
+        if _differs(dep, before):
+            runs = _runs_at(state, dep, day, before)
+        else:
+            runs = []
+            ends = dep.iv_end
+            starts = dep.iv_start
+            advs = dep.iv_adv
+            for i in range(bisect_right(ends, day), len(ends)):
+                if starts[i] <= day:
+                    runs.append((adv_list[advs[i]], starts[i]))
+            for ex in state.index.of_deployment(dep_id).values():
+                if ex.opened_day <= day:
+                    runs.append((ex.advisory, ex.opened_day))
+        if not runs:
             continue
-        for row in exposure_rows(state, dep, day, before, with_texts=False):
+        crit = dep.criticality_on(day, before)
+        for adv, opened in runs:
+            info = facts.get(adv.number)
+            if info is None:
+                continue
+            severity, is_exploited, offset = info
             total += 1
-            exploited += row["exploited"]
-            overdue += row["overdue"]
-            risk += row["weight"]
+            if is_exploited:
+                exploited += 1
+            if check_acceptance and state.accepted_until(dep_id, adv.advisory_id, day, before) is not None:
+                continue
+            weight = crit * severity * (10 if is_exploited else 1)
+            if day > opened + offset:
+                overdue += 1
+                weight *= 5
+            risk += weight
     found = {"day": day, "open_exposures": total, "overdue": overdue,
              "exploited_open": exploited, "risk": risk}
     state.summaries[key] = found

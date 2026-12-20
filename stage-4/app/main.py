@@ -6,6 +6,7 @@ import threading
 import time
 
 from . import routes_admin, routes_feed, routes_fleet, routes_plans, routes_ui  # noqa: F401  (register routes)
+from . import warmup
 from .app import App
 from .server import serve
 
@@ -36,6 +37,7 @@ def main():
     gc.disable()                    # replaying the journal builds millions of records that live on
     app = App(data_dir)
     settle_collector()
+    warmup.start(app)
     sys.stdout.write(f"exposure listening on {port}, state in {data_dir}\n")
     sys.stdout.flush()
     serve(app, port)

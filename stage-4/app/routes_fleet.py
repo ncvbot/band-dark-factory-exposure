@@ -116,7 +116,7 @@ def read_view(state, params):
     known = params.get("known")
     if known is not None:
         if (as_of is None or re.fullmatch(r"[0-9]{1,18}", known) is None
-                or not as_of <= int(known) <= state.day):
+                or not max(as_of, state.base_day) <= int(known) <= state.day):
             raise validation_failed("known must be a day from as_of to %d, with as_of" % state.day)
         cut = state.cut_for(int(known))
     else:

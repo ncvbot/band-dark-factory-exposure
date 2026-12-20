@@ -1,5 +1,6 @@
 """HTTP plumbing: parse a request, authenticate, route, run under the lock, write the answer."""
 import json
+import time
 import socket
 import sys
 import traceback
@@ -50,6 +51,7 @@ def dispatch(app, method, target, headers, body) -> Response:
     req = Request(method, path, parse_qsl(query_text, keep_blank_values=True), headers, body,
                   groups=groups)
     seq = 0
+    app.last_request = time.monotonic()
     try:
         with app.lock:
             try:

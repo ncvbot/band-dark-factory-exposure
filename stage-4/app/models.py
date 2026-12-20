@@ -28,7 +28,7 @@ class Deployment:
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "window_days",
                  "packages", "last_scan_day", "freezes", "via", "crit_log", "windows_log",
                  "scans", "scan_keys", "checkpoints", "late_seqs", "iv_adv", "iv_start",
-                 "iv_end", "imported", "base_open", "number")
+                 "iv_end", "imported", "base_open", "number", "tail")
 
     def __init__(self, deployment_id, team_id, criticality, windows):
         self.deployment_id = deployment_id
@@ -46,6 +46,7 @@ class Deployment:
         # package, entry, ...), dels a tuple of packages.
         self.scans = []
         self.scan_keys = []         # event_key of each scan, for searching
+        self.tail = None            # while replaying: what the last scan left running (else None)
         self.checkpoints = {}       # scan index (a multiple of CHECKPOINT) -> what ran after it
         self.late_seqs = []         # acceptance numbers of scans that went in before others
         # Closed runs of exposures: advisory number, first day, day it ended (the run is open at
@@ -103,11 +104,29 @@ class Deployment:
         """Position of the last scan with a moment on or before the end of `day`, -1 if none."""
         return bisect_right(self.scan_keys, event_key(day + 1, 0) - 1) - 1
 
-    def add_scan(self, day, seq, sets, dels):
+    def add_scan(self, day, seq, sets, dels, replaying=False):
         """Put a scan into the order. `sets`/`dels` are its changes relative to the scan before it
-        in the order. Returns (position, what the deployment runs after it)."""
+        in the order. Returns (position, what the deployment runs after it). When replaying the
+        journal, a scan that ends the order does not build what runs after it (None): only
+        the closing derivation needs that."""
         key = event_key(day, seq)
         pos = bisect_right(self.scan_keys, key)
+        if replaying and pos == len(self.scans):
+            tail = self.tail
+            if tail is None:
+                tail = self.tail = dict(self.packages_at_index(pos - 1)) if pos else {}
+            for pk in dels:
+                tail.pop(pk, None)
+            for i in range(0, len(sets), 2):
+                tail[sets[i]] = sets[i + 1]
+            self.scans.append((day, seq, sets, dels))
+            self.scan_keys.append(key)
+            if pos % CHECKPOINT == 0:
+                self.checkpoints[pos] = dict(tail)
+            if self.last_scan_day is None or day > self.last_scan_day:
+                self.last_scan_day = day
+            return pos, None
+        self.tail = None
         before = self.packages_at_index(pos - 1) if pos else {}
         after = dict(before)
         for pk in dels:

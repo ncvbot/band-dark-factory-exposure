@@ -75,7 +75,7 @@ def run(req, app, key, body, decide, late_window=0) -> Response:
                            "the key was used for a different request")
         return Response(prior[1], unpack_body(prior[2], state))
     try:
-        lowest = state.day if not late_window else max(state.day - late_window, state.floor)
+        lowest = state.day if not late_window else max(state.day - late_window, state.base_day)
         if body["day"] < lowest:
             raise ApiError(409, "stale_time", "day is lower than the highest accepted day")
         made = decide(state, body)

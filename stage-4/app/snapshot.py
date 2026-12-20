@@ -303,6 +303,8 @@ def _restore(state, doc) -> None:
               and isinstance(item[1], str))
         opened[(item[0], item[1])] = _day(item[2])
     table = [tuple(p) for p in doc["package_table"]]
+    entries = doc["entry_table"]
+    windows_of = {d["deployment_id"]: d["windows"] for d in deployments}
     for item, spec in zip(doc["deployments"], deployments):
         dep = state.deployments[spec["deployment_id"]]
         packages = {}
@@ -314,14 +316,58 @@ def _restore(state, doc) -> None:
             _need(pk not in packages and state.release_of(pk, key) is not None)
             packages[pk] = state.entry(pk, entry[2])
         last = _day(item["last_scan_day"], nullable=True)
-        _need((last is None) == (not packages and last is None) or last is not None)
         dep.imported = True
-        if last is not None:
-            sets = []
-            for pk in sorted(packages):
+        history = {}
+        log = item["scan_log"]
+        _need(isinstance(log, list) and (last is None) == (not log))
+        previous = 0
+        for scan in log:
+            _need(isinstance(scan, list) and len(scan) == 3 and isinstance(scan[1], list)
+                  and isinstance(scan[2], list))
+            scan_day = _day(scan[0])
+            _need(previous <= scan_day <= day)
+            previous = scan_day
+            sets, dels = [], []
+            seen = set()
+            for n in scan[2]:
+                _need(is_int(n) and 0 <= n < len(table))
+                _need(table[n] in history and table[n] not in seen)
+                seen.add(table[n])
+                dels.append(table[n])
+                del history[table[n]]
+            for n in scan[1]:
+                _need(is_int(n) and 0 <= n < len(entries))
+                _need(isinstance(entries[n], list) and len(entries[n]) == 2
+                      and is_int(entries[n][0]) and 0 <= entries[n][0] < len(table)
+                      and isinstance(entries[n][1], str))
+                pk = table[entries[n][0]]
+                _need(pk not in seen)
+                seen.add(pk)
+                entry = state.entry(pk, entries[n][1])
+                _need(entry[0] == _version(pk[0], entries[n][1])
+                      and state.release_of(pk, entry[0]) is not None)
+                history[pk] = entry
                 sets.append(pk)
-                sets.append(packages[pk])
-            dep.add_scan(last, 0, tuple(sets), ())
+                sets.append(entry)
+            dep.add_scan(scan_day, 0, tuple(sets), tuple(dels))
+        _need(history == packages and (last is None or last == previous))
+        for name, wanted in (("criticality_log", item["criticality"]),
+                                        ("windows_log", windows_of[spec["deployment_id"]])):
+            entries_log = item[name]
+            _need(isinstance(entries_log, list) and entries_log)
+            checked, before_day = [], 0
+            for logged in entries_log:
+                _need(isinstance(logged, list) and len(logged) == 2)
+                logged_day = _day(logged[0])
+                _need(before_day <= logged_day <= day)
+                before_day = logged_day
+                checked.append((logged_day, 0, logged[1]))
+            _need(checked[-1][2] == wanted)
+            if name == "criticality_log":
+                _need(all(is_int(c[2]) and 1 <= c[2] <= 5 for c in checked))
+                dep.crit_log = checked
+            else:
+                dep.windows_log = [(c[0], 0, list(c[2])) for c in checked]
         dep.packages = packages
         for pk, (key, _) in packages.items():
             state.running.setdefault(pk, {}).setdefault(key, set()).add(dep.deployment_id)
@@ -346,6 +392,9 @@ def _restore(state, doc) -> None:
         dep = state.deployments[dep_id]
         adv = state.advisories[adv_id]
         state.index.open(dep, adv, dep.packages[adv.pk][1], start, dep.via.get(adv.pk, ()))
+    for dep in state.deployments.values():
+        if len(dep.scans) > 1:
+            state.refresh_deployment(dep)       # the runs that ended before the document's day
     for item in doc["plans"]:
         _obj(item, ("day", "slots", "upgrades"))
         _need(is_int(item["slots"]) and 0 <= item["slots"] <= 1000 and isinstance(item["upgrades"], list))
@@ -364,3 +413,4 @@ def _restore(state, doc) -> None:
                                             bodies.get((entry[0], entry[1]), entry[4])]
     state.day = day
     state.floor = floor
+    state.base_day = day

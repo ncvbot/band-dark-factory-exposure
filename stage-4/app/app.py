@@ -5,6 +5,7 @@ journal to disk (callers waiting together share one flush) before it answers, so
 """
 import hashlib
 import threading
+import time
 
 from . import snapshot
 from .state import State
@@ -14,6 +15,7 @@ from .store import Journal
 class App:
     def __init__(self, data_dir: str):
         self.lock = threading.Lock()
+        self.last_request = time.monotonic()      # read by the idle-time warm-up (warmup.py)
         self.state = State()
         self.journal = Journal(data_dir)
         self._replay(self.journal.load())
@@ -33,14 +35,18 @@ class App:
 
     def replay_into(self, state, records):
         """Apply logged records (as the journal holds them) to `state`."""
+        state.replaying = True          # scans are settled once at the end, not one by one
         for rec in records:
             if not isinstance(rec, dict) or set(rec) - {"ev", "idem"}:
                 raise ValueError("not a record")
             ev = rec.get("ev")
             if ev is not None:
                 if ev["op"] == "reset":
+                    state.finish_replay()
                     state.reset_to(ev["fixture"])
+                    state.replaying = True
                 elif ev["op"] == "import":
+                    state.finish_replay()
                     snapshot.restore(state, ev["doc"])
                 else:
                     state.apply(ev)
@@ -49,6 +55,7 @@ class App:
                 if not (isinstance(entry, list) and len(entry) == 5):
                     raise ValueError("not an idempotency entry")
                 state.idem[(entry[0], entry[1])] = [entry[2], entry[3], entry[4]]
+        state.finish_replay()
 
     def replace_with_log(self, records):
         """Import of this service's own export: replay the records on a fresh state, and when
