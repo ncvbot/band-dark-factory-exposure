@@ -2,6 +2,7 @@
 late exploit flags; every as_of/known read, every write and the transfer of the whole history stay inside their limits (1 s; 10 s for
 export/import), also 50 in flight and the first read after a hard restart."""
 import concurrent.futures as cf
+import os
 import random
 import time
 import pytest
@@ -158,3 +159,56 @@ def test_first_reads_after_hard_restart_with_stage4_history(svc, monkeypatch):
     assert r.status == 200 and r.elapsed <= LIMIT
     r = svc.p("/plans", OPS, {"day": top + 1, "slots": 40}, key="plan-after")
     assert r.status == 201 and r.elapsed <= LIMIT
+
+
+def test_worst_case_every_package_changes_on_every_scan():
+    """300 deployments x 30 packages, a scan of every deployment every day for DAYS days (default 180 = 54,000 scans) in which EVERY package
+    changes version, a tenth of them late (up to 14 days) and 600 advisories: reads of the past (as_of/known) at 50 in flight stay <= 1 s,
+    writes <= 1 s, export/import <= 10 s.  Set WORST_DAYS to shorten."""
+    days = int(os.environ.get("WORST_DAYS", "180"))
+    reset(big_world())
+    pk = ["p%03d" % i for i in range(100)]
+    assert all(x.status == 201 for x in par(lambda pv: rel(pv[0], pv[1], day=0, eco="wren"), [(p, "1.%d.0" % j) for p in pk for j in range(30)]))
+    assert all(x.status == 201 for x in par(lambda i: adv("ADV%03d" % i, pk[i % 100], [("1.%d.0" % (i % 25), "1.%d.0" % (i % 25 + 4))], sev=i % 101, lik=1, day=0, eco="wren"), range(600)))
+    worst = 0.0
+    for day in range(days):
+        def sc(i):
+            r2 = random.Random(day * 1009 + i)
+            d = day if i % 10 else max(0, day - 1 - (i % 14))
+            mine = random.Random(i).sample(pk, 30)
+            return scan("dep%03d" % i, [("wren", p, "1.%d.0" % ((day * 7 + i + k) % 30)) for k, p in enumerate(mine)], d)
+        res = par(sc, range(300), 50)
+        bad = [(r.status, round(r.elapsed, 2)) for r in res if r.status != 200 or r.elapsed > LIMIT]
+        assert not bad, (day, bad[:5])
+        worst = max(worst, max(r.elapsed for r in res))
+        if day % 10 == 5:
+            r = plan(day, 40)
+            assert r.status == 201 and r.elapsed <= LIMIT, (day, r.elapsed)
+    top = summary()["day"]
+    probe = [(d, k) for d in (0, days // 3, 2 * days // 3, top) for k in (d, top)]
+    def rd(i):
+        d, k = probe[i % len(probe)]
+        if i % 3 == 0:
+            return get("/summary", OPS, query={"as_of": d, "known": k})
+        return get("/exposures", OPS, query={"as_of": d, "known": k, "limit": 500})
+    res = par(rd, range(200), 50)
+    assert all(r.status == 200 and r.elapsed <= LIMIT for r in res), [(r.status, round(r.elapsed, 2)) for r in res if r.elapsed > LIMIT or r.status != 200][:5]
+    # mixed: late scans, amendments and reads of the past at the same time
+    def mix(i):
+        if i % 4 == 0:
+            return scan("dep%03d" % (i % 300), [("wren", "p000", "1.%d.0" % (i % 30))], max(0, top - (i % 14)))
+        if i % 4 == 1:
+            return amend("ADV%03d" % (i % 600), top, severity=i % 101)
+        d, k = probe[i % len(probe)]
+        return get("/exposures", OPS, query={"as_of": d, "known": k, "limit": 500})
+    res = par(mix, range(200), 50)
+    assert all(r.status in (200, 409) and r.elapsed <= LIMIT for r in res), [(r.status, round(r.elapsed, 2)) for r in res if r.elapsed > LIMIT][:5]
+    ex = call("GET", "/_test/export")
+    assert ex.status == 200 and ex.elapsed <= 10.0, ex.elapsed
+    want = {p: exposures(OPS, as_of=p[0], known=p[1], limit=500) for p in probe}
+    reset()
+    t1 = call("POST", "/_test/import", raw=ex.raw)
+    assert t1.status == 204 and t1.elapsed <= 10.0, t1.elapsed
+    for p, v in want.items():
+        r = get("/exposures", OPS, query={"as_of": p[0], "known": p[1], "limit": 500})
+        assert r.status == 200 and r.elapsed <= LIMIT and r.json == v, p
