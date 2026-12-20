@@ -56,6 +56,10 @@ API
   limit    maximum number of sets to return (default 1: the cheapest).
   max_size maximum number of upgrades in a returned set (default 8: sets above that are never useful for a plan and
            are not searched).
+  After a call, ``Deployment.exhausted`` tells whether the budget ran out: an empty result with ``exhausted`` False and
+  ``accept`` None, ``fixed`` empty and ``max_size`` >= the number of upgradable packages PROVES that no consistent set
+  exists (for any plan context: planned upgrades can only add moved packages, never remove a need).
+
   deepen   True (default): iterative deepening, cheapest sets first (exponential in the size of the answer when the
            cheapest set is large).  False: one depth-first search to ``max_size``: the first consistent set found is
            returned, not necessarily the smallest, but a long lock-step chain of 30 packages is found in about 30 nodes.
@@ -98,6 +102,7 @@ Status: implemented (S3-C step 2); see stage-3/tests/test_closure_*.py for the b
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import Callable, Dict, Hashable, Iterable, List, Optional, Sequence, Tuple
 
 Key = Tuple[str, str]
@@ -117,21 +122,95 @@ def _split(req):
     return req[0], req[1], (req[0], id(req[1]))
 
 
+class Universe:
+    """What is shared by every deployment planned together: the memo of requirements per (key, version) and the classes
+    of interchangeable versions of each package.  ``all_versions(key)`` lists EVERY known version of a package (yanked
+    ones included: they may be running); the classes are computed over them once and every deployment only filters its
+    own candidates.  Build one per planning run (or per state of the releases) and pass it to every ``Deployment``."""
+
+    def __init__(self, needs: Callable[[Key, Version], Sequence[Requirement]], keys: Iterable[Key],
+                 all_versions: Callable[[Key], Sequence[Version]], intervals: bool = False) -> None:
+        """``intervals=True``: the caller promises that every requirement's third element is ``(lo, hi)`` (``None`` =
+        open end) and that ``inside(v) == (lo is None or v >= lo) and (hi is None or v < hi)`` for comparable versions;
+        classes are then found by bisection on the interval ends instead of evaluating every predicate."""
+        self._needs = needs
+        self.intervals = intervals
+        self._bounds: Dict[Key, list] = {}
+        self.cache: Dict[Tuple[Key, Version], tuple] = {}
+        self.keys = list(keys)
+        self.all_versions = all_versions
+        self._plist: Optional[Dict[Key, list]] = None
+        self._ids: Dict[Key, Dict[Version, int]] = {}
+
+    def requirements(self, key: Key, version: Version) -> tuple:
+        c = self.cache.get((key, version))
+        if c is None:
+            c = tuple(_split(r) for r in self._needs(key, version))
+            self.cache[(key, version)] = c
+        return c
+
+    def plist(self) -> Dict[Key, list]:
+        if self._plist is None:
+            preds: Dict[Key, Dict[tuple, Callable[[Version], bool]]] = {}
+            ends: Dict[Key, set] = {}
+            for k in self.keys:
+                for v in self.all_versions(k):
+                    for dep, inside, ident in self.requirements(k, v):
+                        preds.setdefault(dep, {}).setdefault(ident, inside)
+                        if self.intervals:
+                            lo, hi = ident[1]
+                            e = ends.setdefault(dep, set())
+                            if lo is not None:
+                                e.add(lo)
+                            if hi is not None:
+                                e.add(hi)
+            if self.intervals:
+                self._bounds = {k: sorted(e) for k, e in ends.items()}
+                self._plist = {k: [] for k in preds}
+            else:
+                self._plist = {k: [p for _, p in sorted(d.items(), key=lambda kv: repr(kv[0]))] for k, d in preds.items()}
+        return self._plist
+
+    def class_id(self, key: Key, version: Version) -> int:
+        """interchangeability class of a version of a package: same own requirements, same answers to every range
+        other releases demand of the package"""
+        ids = self._ids.get(key)
+        if ids is None:
+            plist = self.plist().get(key, ())
+            bounds = self._bounds.get(key, ())
+            interned: Dict[tuple, int] = {}
+            ids = self._ids[key] = {}
+            for v in self.all_versions(key):
+                if self.intervals:
+                    sig = (tuple(ident for _, _, ident in self.requirements(key, v)), bisect_right(bounds, v))
+                else:
+                    sig = (tuple(ident for _, _, ident in self.requirements(key, v)), tuple(bool(p(v)) for p in plist))
+                ids[v] = interned.setdefault(sig, len(interned))
+        return ids[version]
+
+
 class Deployment:
     """One deployment's running versions, upgrade candidates and requirements (see the module docstring)."""
 
     def __init__(self, running: Dict[Key, Version], candidates: Dict[Key, List[Version]],
                  needs: Callable[[Key, Version], Sequence[Requirement]],
-                 cache: Optional[Dict[Tuple[Key, Version], tuple]] = None) -> None:
+                 cache: Optional[Dict[Tuple[Key, Version], tuple]] = None,
+                 universe: Optional["Universe"] = None) -> None:
         """``cache``: optional dict shared by several Deployment objects built over the same ``needs`` (the memo of
         requirements per (key, version) does not depend on the deployment); ``candidates`` lists are not copied when
         the caller promises not to mutate them (pass tuples/lists it owns)."""
         self.running = dict(running)
         self.candidates = candidates
         self._needs = needs
-        self._ncache: Dict[Tuple[Key, Version], tuple] = cache if cache is not None else {}
+        self._universe_obj = universe
+        if universe is not None:
+            self._ncache = universe.cache
+            self._needs = universe._needs
+        else:
+            self._ncache = cache if cache is not None else {}
         self._reps: Optional[Dict[Key, List[Version]]] = None
         self._plist: Dict[Key, list] = {}
+        self.exhausted = False
 
     # ------------------------------------------------------------------ requirements
     def requirements(self, key: Key, version: Version) -> tuple:
@@ -169,6 +248,9 @@ class Deployment:
     def _universe(self) -> None:
         """collect, per package, the requirement predicates other packages (any version) put on it"""
         if self._reps is not None:
+            return
+        if self._universe_obj is not None:
+            self._reps = {}
             return
         keys = set(self.running) | set(self.candidates)
         preds: Dict[Key, Dict[tuple, Callable[[Version], bool]]] = {}
@@ -223,6 +305,8 @@ class Deployment:
     def _signature(self, key: Key, v: Version):
         """what the requirements of this deployment can tell about version ``v`` of ``key``: its own requirements and
         which of the ranges others demand of ``key`` contain it"""
+        if self._universe_obj is not None:
+            return self._universe_obj.class_id(key, v)
         plist = self._plist.get(key, ())
         return (tuple(ident for _, _, ident in self.requirements(key, v)), tuple(bool(p(v)) for p in plist))
 
@@ -232,6 +316,7 @@ class Deployment:
                   max_size: Optional[int] = None, budget: Optional[int] = None,
                   deepen: bool = True) -> List[Tuple[Upgrade, ...]]:
         fixed = dict(fixed or {})
+        self.exhausted = False          # True when the last call stopped because the node budget ran out
         if key in fixed or key not in self.running or key not in self.candidates or limit < 1:
             return []
         max_size = _DEFAULT_MAX_SIZE if max_size is None else max_size
@@ -256,6 +341,7 @@ class Deployment:
         def dfs(chosen: Dict[Key, Version], lim: int, visited: set) -> bool:
             """returns True when the search must stop (limit reached or budget exhausted)"""
             if nodes_left[0] <= 0:
+                self.exhausted = True
                 return True
             nodes_left[0] -= 1
             if accept is not None and not accept(chosen):

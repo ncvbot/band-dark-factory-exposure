@@ -22,6 +22,8 @@ they now run. When no unit with a gain is left but slots remain, rule 4 forces t
 is left, losers included, while anything fits.
 """
 import heapq
+import os
+import sys
 import time
 
 from .bundles import Budget, DepContext
@@ -30,8 +32,8 @@ from .package_data import PackageData
 
 POPULAR = 8               # most common best versions offered to every deployment of a package
 LOWEST_SUM = 2            # cheapest versions (by S) offered as well
-SHARING_BUDGET = 0.2      # seconds after which no more shared targets are offered
-SECOND_TRY = 0.12         # a plan that took less than this is planned a second way as well
+SHARING_BUDGET = 0.08     # seconds after which no more shared targets are offered
+SECOND_TRY = 0.07         # a plan that took less than this is planned a second way as well
 
 
 def _package_data(state, pk) -> PackageData:
@@ -259,6 +261,8 @@ def plan_upgrades(state, day: int, slots: int):
         if again.total > plan.total:
             plan = again
     upgrades = plan.upgrades
+    if os.environ.get("EXACT_DEBUG"):
+        print("fast phase %.3f taken=%d" % (time.monotonic() - started, plan.taken_count()), file=sys.stderr, flush=True)
     if plan.taken_count() < slots:
         # rule 4, exactly: nothing closable may be left while slots remain
         upgrades = exact_fill(state, day, slots, upgrades, started)

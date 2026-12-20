@@ -16,8 +16,8 @@ from .package_data import Pair
 SCAN_LIMIT = 300          # versions examined when looking for a version that fits
 FIX_CHOICES = 3           # versions tried for each package that has to move
 SEARCH_NODES = 40         # states examined per anchor
-TOTAL_NODES = 4000        # states examined per plan; after that only upgrades that need nothing
-SEARCH_SECONDS = 0.1      # time for searching; after that the same
+TOTAL_NODES = 2000        # states examined per plan; after that only upgrades that need nothing
+SEARCH_SECONDS = 0.06     # time for searching; after that the same
 OWN_BUNDLES = 2           # bundles kept for the best versions of a package
 OWN_CANDIDATES = 60       # versions of a package ranked by gain when looking for those
 OWN_TRIES = 10            # of them tried before giving up on a package
