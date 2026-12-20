@@ -32,8 +32,8 @@ from bisect import bisect_right
 
 from .closure import Deployment, Universe
 
-CAP_EXACT = 0.25        # seconds for the whole exact pass
-CAP_TOTAL = 0.35        # seconds from the start of the plan
+CAP_EXACT = 0.22        # seconds for the whole exact pass
+CAP_TOTAL = 0.32        # seconds from the start of the plan
 TEMPLATE_TRIES = 3      # distinct signatures tried per advisory without a template
 SEARCH_BUDGET = 1200    # largest budget of a search in the ordinary rounds (pure() also tries small sets first below it)
 RETRY_BUDGET = 9000     # budget of the last round
