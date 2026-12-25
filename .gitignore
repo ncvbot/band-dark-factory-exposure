@@ -1,0 +1,6 @@
+
+# Desktop wrapper build output (Build EXE workflow)
+desktop/node_modules/
+desktop/site/
+desktop/release/
+desktop/package-lock.json
